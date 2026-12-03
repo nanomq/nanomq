@@ -600,8 +600,6 @@ hybrid_tcp_disconnect_cb(nng_pipe p, nng_pipe_ev ev, void *arg)
 
 	// node->connected is swapped to NULL during REST hot reload
 	// (rest_api.c); node->mtx guards that pointer, not the atomic value.
-	// A reload holds node->mtx while closing the old socket; blocking here
-	// would deadlock nng_close, so skip the update while a reload is in flight.
 	conf_bridge_node *node = bridge_arg->config;
 	if (!nng_atomic_get_bool(bridge_arg->reloading)) {
 		nng_mtx_lock(node->mtx);
@@ -719,8 +717,6 @@ hybrid_quic_disconnect_cb(nng_pipe p, nng_pipe_ev ev, void *arg)
 	bridge_param *bridge_arg = arg;
 	// node->connected is swapped to NULL during REST hot reload
 	// (rest_api.c); node->mtx guards that pointer, not the atomic value.
-	// A reload holds node->mtx while closing the old socket; blocking here
-	// would deadlock nng_close, so skip the update while a reload is in flight.
 	conf_bridge_node *node = bridge_arg->config;
 	if (!nng_atomic_get_bool(bridge_arg->reloading)) {
 		nng_mtx_lock(node->mtx);
@@ -1338,8 +1334,7 @@ bridge_tcp_disconnect_cb(nng_pipe p, nng_pipe_ev ev, void *arg)
 	conf_bridge_node *node = bridge_arg->config;
 	// The atomic value is lock-free; the mutex guards the connected pointer,
 	// which REST hot reload swaps to NULL across conf_bridge_node_destroy.
-	// A reload holds node->mtx while closing the old socket; blocking here
-	// would deadlock nng_close, so skip the update while a reload is in flight.
+	// Ignore notifications from the retiring connection during replacement.
 	if (!nng_atomic_get_bool(bridge_arg->reloading)) {
 		nng_mtx_lock(node->mtx);
 		nng_atomic_set_bool(node->connected, false);
@@ -1900,8 +1895,11 @@ done:
 	return rv;
 }
 
+// On success the caller owns the old socket and client and closes them
+// after releasing any lock that their completion callbacks acquire.
 int
-bridge_reload(nng_socket *sock, conf *config, conf_bridge_node *node)
+bridge_replace_socket(conf *config, conf_bridge_node *node,
+    nng_socket *retired_sock, nng_mqtt_client **retired_client)
 {
 	int rv = 0;
 	if (node->address == NULL)
@@ -1934,7 +1932,6 @@ bridge_reload(nng_socket *sock, conf *config, conf_bridge_node *node)
 	bridge_param    *bridge_arg = (bridge_param *) node->bridge_arg;
 	nng_mqtt_client *old_client = bridge_arg->client;
 	tsock                       = bridge_arg->sock;
-	sock                        = tsock;
 
 	nng_mtx_lock(reload_lock);
 	bool _enable = node->enable;
@@ -1966,29 +1963,32 @@ bridge_reload(nng_socket *sock, conf *config, conf_bridge_node *node)
 		nng_free(new, sizeof(nng_socket));
 		return rv;
 	}
-	if (0 == strncmp(node->address, tcp_scheme, strlen(tcp_scheme)) ||
-	    0 == strncmp(node->address, tls_scheme, strlen(tls_scheme))) {
-		nng_sock_replace(*tsock, *new);
-		nng_close(*tsock);
-		nng_free(tsock, sizeof(nng_socket));
-#if defined(SUPP_QUIC)
-	} else if (0 ==
-	    strncmp(node->address, quic_scheme, strlen(quic_scheme))) {
-		nng_sock_replace(*tsock, *new);
-		nng_close(*tsock);
-		nng_free(tsock, sizeof(nng_socket));
-#endif
-	} else {
-		log_error("Unsupported bridge protocol.\n");
-	}
-	node->sock               = new;
-	node->enable             = _enable;
-	bridge_arg->sock         = new;
+	nng_sock_replace(*tsock, *new);
+	node->sock       = new;
+	node->enable     = _enable;
+	bridge_arg->sock = new;
+	*retired_sock    = *tsock;
+	*retired_client  = old_client;
+	nng_free(tsock, sizeof(*tsock));
 	nng_mtx_unlock(reload_lock);
-	if (old_client != NULL) {
-		nng_mqtt_client_free(old_client, true);
-	}
+	return 0;
+}
 
+int
+bridge_reload(nng_socket *sock, conf *config, conf_bridge_node *node)
+{
+	nng_socket       retired_sock;
+	nng_mqtt_client *retired_client;
+	int              rv;
+	(void) sock;
+	if ((rv = bridge_replace_socket(
+	         config, node, &retired_sock, &retired_client)) != 0) {
+		return rv;
+	}
+	nng_close(retired_sock);
+	if (retired_client != NULL) {
+		nng_mqtt_client_free(retired_client, true);
+	}
 	return 0;
 }
 
