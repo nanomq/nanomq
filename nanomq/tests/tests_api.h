@@ -1547,7 +1547,7 @@ get_dflt_conf()
 		    "Cannot allocate storge for configuration, quit\n");
 		exit(EXIT_FAILURE);
 	}
-	conf_init(nanomq_conf);
+	conf_init_default(nanomq_conf);
 	nanomq_conf->url                    = NULL;
 	snprintf(
 	    test_env_test_addr, sizeof(test_env_test_addr), "nmq-tcp://127.0.0.1:%s",
@@ -1570,6 +1570,10 @@ get_dflt_conf()
 	nanomq_conf->websocket.tls_enable = false;
 	nanomq_conf->http_server.enable   = false;
 	nanomq_conf->web_hook.enable      = false;
+	int rv = conf_init_late(nanomq_conf);
+	if (rv != 0) {
+		nng_fatal("conf_init_late", rv);
+	}
 	return nanomq_conf;
 }
 
@@ -1664,9 +1668,13 @@ get_test_conf(conf_type type)
 			test_env_track_conf_file(resolved_conf_path);
 		}
 	}
-	conf_init(nmq_conf);
+	conf_init_default(nmq_conf);
 	nmq_conf->conf_file = conf_path;
 	conf_parse_ver2(nmq_conf, false);
+	int rv = conf_init_late(nmq_conf);
+	if (rv != 0) {
+		nng_fatal("conf_init_late", rv);
+	}
 
 #ifndef NNG_SUPP_TLS
 	disable_tls_for_tests(nmq_conf);

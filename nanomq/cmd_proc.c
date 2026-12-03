@@ -64,7 +64,7 @@ handle_recv(const char *msg, size_t msg_len, conf *config, char **err_msg)
 		goto err;
 	}
 
-	conf_init(new_conf);
+	conf_init_default(new_conf);
 	new_conf->conf_file = conf_file != NULL
 	    ? nng_strdup(conf_file)
 	    : nng_strdup(config->conf_file);
@@ -81,6 +81,10 @@ handle_recv(const char *msg, size_t msg_len, conf *config, char **err_msg)
 		break;
 	default:
 		*err_msg = nng_strdup("reload failed, wrong conf type!");
+		goto err;
+	}
+	if (conf_init_late(new_conf) != 0) {
+		*err_msg = nng_strdup("reload failed, cannot initialize configuration!");
 		goto err;
 	}
 

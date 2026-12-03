@@ -266,7 +266,7 @@ main(void)
 	snprintf(broker_url, sizeof(broker_url), "nmq-tcp://127.0.0.1:%u", port);
 	conf *cfg = nng_zalloc(sizeof(*cfg));
 	assert(cfg != NULL);
-	conf_init(cfg);
+	conf_init_default(cfg);
 	cfg->url = nng_strdup(broker_url);
 	if (getenv("ORDER_TEST_PARALLEL")) {
 		cfg->parallel = atoi(getenv("ORDER_TEST_PARALLEL"));
@@ -274,6 +274,7 @@ main(void)
 	assert(cfg->parallel > 0);
 	cfg->websocket.enable = false;
 	cfg->qos_duration = 60;
+	assert(conf_init_late(cfg) == 0);
 	nng_stream_listener_free(reserved);
 	nng_thread *broker;
 	assert(nng_thread_create(&broker, (void *) broker_start_with_conf, cfg) == 0);
