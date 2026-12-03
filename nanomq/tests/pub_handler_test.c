@@ -131,7 +131,7 @@ void
 test_pub_v5_topic_alias_all_auth_disabled()
 {
 	conf *cfg = nng_zalloc(sizeof(conf));
-	conf_init(cfg);
+	conf_init_default(cfg);
 	// mimic the reported config: the auth.http_auth section is present
 	// so its top-level enable flag ends up true, every sub request is
 	// disabled, yet urls are configured. The entry guard must honor the
@@ -140,6 +140,8 @@ test_pub_v5_topic_alias_all_auth_disabled()
 	cfg->auth_http.enable         = true;
 	cfg->auth_http.super_req.url  = nng_strdup("http://127.0.0.1:8080/super");
 	cfg->auth_http.acl_req.url    = nng_strdup("http://127.0.0.1:8080/acl");
+	if (conf_init_late(cfg) != 0)
+		abort();
 	cfg->max_topic_alias          = 5;
 
 	nano_work *work = nng_zalloc(sizeof(*work));
@@ -185,13 +187,12 @@ void
 test_pub_v5_topic_alias_auth_enabled()
 {
 	conf *cfg = nng_zalloc(sizeof(conf));
-	conf_init(cfg);
+	conf_init_default(cfg);
 	cfg->auth_http.enable        = true;
 	cfg->auth_http.acl_req.enable = true;
 	cfg->auth_http.acl_req.url    = nng_strdup("http://127.0.0.1:9/acl");
-	// the hocon parser allocates the per-request mutex (conf_ver2.c);
-	// conf_init does not, mirror it here (freed by conf_fini)
-	nng_mtx_alloc(&cfg->auth_http.acl_req.mtx);
+	if (conf_init_late(cfg) != 0)
+		abort();
 	cfg->max_topic_alias          = 5;
 
 	nano_work *work = nng_zalloc(sizeof(*work));

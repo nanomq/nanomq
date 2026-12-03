@@ -1980,6 +1980,17 @@ broker_parse_opts(int argc, char **argv, conf *config)
 	return rv == -1;
 }
 
+static int
+broker_conf_init_late(conf *config)
+{
+	int rv = conf_init_late(config);
+	if (rv != 0) {
+		fprintf(stderr, "Cannot initialize broker configuration: %s\n",
+		    nng_strerror(rv));
+	}
+	return rv;
+}
+
 int
 broker_start(int argc, char **argv)
 {
@@ -2003,7 +2014,7 @@ broker_start(int argc, char **argv)
 	}
 
 	// Priority: config < environment variables < command opts
-	conf_init(nanomq_conf);
+	conf_init_default(nanomq_conf);
 
 	// Get execute path.
 #if defined(NANO_PLATFORM_LINUX)
@@ -2040,7 +2051,9 @@ broker_start(int argc, char **argv)
 		// HOCON as default
 		conf_parse_ver2(nanomq_conf, false);
 	}
-
+	// The config file path is read from the environment before parsing.
+	// Apply the thread overrides to the parsed values before CLI options.
+	read_env_threads(nanomq_conf);
 	if (!broker_parse_opts(argc, argv, nanomq_conf)) {
 		conf_fini(nanomq_conf);
 		fprintf(stderr, "Cannot parse command line arguments, quit\n");
@@ -2086,6 +2099,10 @@ broker_start(int argc, char **argv)
 		rc = -1;
 	}
 #endif
+	if (broker_conf_init_late(nanomq_conf) != 0) {
+		conf_fini(nanomq_conf);
+		return EXIT_FAILURE;
+	}
 #if defined(ENABLE_LOG)
 	if ((rc = log_init(&nanomq_conf->log)) != 0) {
 		NANO_NNG_FATAL("log_init", rc);
@@ -2129,7 +2146,7 @@ broker_start_with_conf(void *nmq_conf)
 			exit(EXIT_FAILURE);
 		}
 
-		conf_init(nanomq_conf);
+		conf_init_default(nanomq_conf);
 		read_env_conf(nanomq_conf);
 	}
 
@@ -2174,6 +2191,13 @@ broker_start_with_conf(void *nmq_conf)
 	}
 #endif
 
+	if (broker_conf_init_late(nanomq_conf) != 0) {
+		if (nmq_conf == NULL) {
+			conf_fini(nanomq_conf);
+		}
+		broker_start_rc = EXIT_FAILURE;
+		return NULL;
+	}
 #if defined(ENABLE_LOG)
 	if ((rc = log_init(&nanomq_conf->log)) != 0) {
 		NANO_NNG_FATAL("log_init", rc);
@@ -2236,7 +2260,7 @@ broker_reload(int argc, char **argv)
 		exit(EXIT_FAILURE);
 	}
 
-	conf_init(nanomq_conf);
+	conf_init_default(nanomq_conf);
 
 	int rc = file_path_parse(argc, argv, &nanomq_conf->conf_file);
 	if (!rc) {
@@ -2245,13 +2269,21 @@ broker_reload(int argc, char **argv)
 	}
 
 	if (nanomq_conf->conf_file == NULL) {
-		nanomq_conf->conf_file = CONF_PATH_NAME;
+		nanomq_conf->conf_file = nng_strdup(CONF_PATH_NAME);
+		if (nanomq_conf->conf_file == NULL) {
+			conf_fini(nanomq_conf);
+			return EXIT_FAILURE;
+		}
 		printf("Config file is not specified, use default config "
 		       "file: %s\n",
 		    nanomq_conf->conf_file);
 	}
 
 	conf_parse_ver2(nanomq_conf, false);
+	if (broker_conf_init_late(nanomq_conf) != 0) {
+		conf_fini(nanomq_conf);
+		return EXIT_FAILURE;
+	}
 	char *msg = encode_client_cmd(nanomq_conf->conf_file, rc);
 
 	char *cmd_ipc_url = nanomq_conf->hook_ipc_url == NULL
@@ -2306,7 +2338,7 @@ broker_reload(int argc, char **argv)
 		exit(EXIT_FAILURE);
 	}
 
-	conf_init(nanomq_conf);
+	conf_init_default(nanomq_conf);
 
 	int rc = file_path_parse(argc, argv, &nanomq_conf->conf_file);
 	if (!rc) {
@@ -2315,13 +2347,21 @@ broker_reload(int argc, char **argv)
 	}
 
 	if (nanomq_conf->conf_file == NULL) {
-		nanomq_conf->conf_file = CONF_PATH_NAME;
+		nanomq_conf->conf_file = nng_strdup(CONF_PATH_NAME);
+		if (nanomq_conf->conf_file == NULL) {
+			conf_fini(nanomq_conf);
+			return EXIT_FAILURE;
+		}
 		printf("Config file is not specified, use default config "
 		       "file: %s\n",
 		    nanomq_conf->conf_file);
 	}
 
 	conf_parse_ver2(nanomq_conf, false);
+	if (broker_conf_init_late(nanomq_conf) != 0) {
+		conf_fini(nanomq_conf);
+		return EXIT_FAILURE;
+	}
 
 	char *msg = encode_client_cmd(nanomq_conf->conf_file, rc);
 	char *cmd_ipc_url = nanomq_conf->hook_ipc_url == NULL

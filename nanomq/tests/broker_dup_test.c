@@ -553,11 +553,13 @@ main(void)
 	}
 	conf *cfg = nng_zalloc(sizeof(*cfg));
 	assert(cfg != NULL);
-	conf_init(cfg);
+	conf_init_default(cfg);
 	cfg->url = nng_strdup(broker_urls[0]);
 	cfg->parallel = 4;
 	cfg->qos_duration = 1;
 	cfg->batch_resend = true;
+	if (conf_init_late(cfg) != 0)
+		abort();
 	char dbdir[] = "/tmp/nanomq-ack-test-XXXXXX";
 	if (getenv("NANOMQ_ACK_TEST_SQLITE") != NULL) {
 		assert(mkdtemp(dbdir) != NULL);

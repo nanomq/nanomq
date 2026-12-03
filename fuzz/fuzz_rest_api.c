@@ -85,7 +85,11 @@ ensure_inited(void)
 	if (broker_conf == NULL) {
 		abort();
 	}
-	conf_init(broker_conf);
+	conf_init_default(broker_conf);
+	if (conf_init_late(broker_conf) != 0) {
+		conf_fini(broker_conf);
+		abort();
+	}
 	g_broker_sock.data = broker_conf;
 	int rv = nng_nmq_tcp0_open(&g_broker_sock);
 	if (rv != 0) {

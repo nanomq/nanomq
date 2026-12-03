@@ -271,9 +271,10 @@ check_transport(bool tls, bool ws)
 {
 	conf *cfg = nng_zalloc(sizeof(*cfg));
 	assert(cfg != NULL);
-	conf_init(cfg);
+	conf_init_default(cfg);
 	// The limit covers the fixed header as well as Remaining Length.
 	cfg->max_packet_size = 64;
+	assert(conf_init_late(cfg) == 0);
 	nng_socket sock = { .data = cfg };
 	nng_listener listener;
 	assert(nng_nmq_tcp0_open(&sock) == 0);

@@ -364,7 +364,8 @@ main(void)
 {
 	conf *cfg = nng_zalloc(sizeof(*cfg));
 	CHECK(cfg != NULL);
-	conf_init(cfg);
+	conf_init_default(cfg);
+	CHECK(conf_init_late(cfg) == 0);
 	nng_socket sock = { .data = cfg };
 	CHECK(nng_nmq_tcp0_open(&sock) == 0);
 	CHECK(nng_socket_set_ms(sock, NNG_OPT_RECVTIMEO, 1000) == 0);

@@ -317,9 +317,10 @@ main(void)
 {
 	conf *cfg = nng_zalloc(sizeof(*cfg));
 	assert(cfg != NULL);
-	conf_init(cfg);
+	conf_init_default(cfg);
 	assert(nng_mtx_alloc(&cfg->restapi_lk) == 0);
 	cfg->http_server.auth_type = BASIC;
+	assert(conf_init_late(cfg) == 0);
 	conf_http_server_update_legacy(&cfg->http_server, "admin", "public");
 	set_global_conf(cfg);
 	set_http_server_conf(&cfg->http_server);
