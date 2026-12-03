@@ -1597,10 +1597,17 @@ error:
 	return rv;
 }
 
-/**
- * independent callback API for bridging aio
- * only deal with PUB msg
- */
+// Call with node->mtx held. SQLite can accept sends while disconnected.
+static bool
+bridge_can_send(conf_bridge_node *node)
+{
+#if defined(NNG_SUPP_SQLITE)
+	if (node->sqlite.enable)
+		return true;
+#endif
+	return nng_atomic_get_bool(node->connected);
+}
+
 void
 bridge_send_cb(void *arg)
 {
@@ -1614,7 +1621,7 @@ bridge_send_cb(void *arg)
 	log_debug("bridge to %s msg sent", node->address);
 	nng_mtx_lock(mtx);
 	socket = node->sock;
-	if (!node->busy)
+	if (!node->busy && bridge_can_send(node))
 		if (nng_lmq_get(node->ctx_msgs, &msg) == 0) {
 			log_debug("resending cached msg from broker ctx");
 			nng_aio_set_msg(node->resend_aio, msg);
@@ -1637,7 +1644,7 @@ bridge_resend_cb(void *arg)
 	nng_mtx_lock(mtx);
 	socket = node->sock;
 	node->busy = false;
-	if (nng_lmq_get(node->ctx_msgs, &msg) == 0) {
+	if (bridge_can_send(node) && nng_lmq_get(node->ctx_msgs, &msg) == 0) {
 		log_debug("resending cached msg at resend cb");
 		nng_aio_set_msg(node->resend_aio, msg);
 		nng_aio_set_timeout(node->resend_aio, node->cancel_timeout);
@@ -2137,12 +2144,7 @@ bridge_pub_handler(nano_work *work)
 					// what if send qos msg failed?
 					// nanosdk deal with fail send and close the pipe
 					if (nng_aio_busy(node->bridge_aio[index]) ||
-					// put SQLite cache to use first
-						(!nng_atomic_get_bool(node->connected)
-#if defined(NNG_SUPP_SQLITE)
-						&& !node->sqlite.enable
-#endif
-						)) {
+					    !bridge_can_send(node)) {
 						if (qos == 0) {
 							nng_msg_free(bridge_msg);
 							log_warn(
