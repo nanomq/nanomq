@@ -44,10 +44,23 @@ def find_nanomq():
 
 
 def read_packet(conn):
-    """Read one MQTT packet, return (type, body) or None on close."""
+    """Read one MQTT packet, return (type, body) or None on close.
+
+    Only the wait for the first byte may time out; once a packet has
+    started, the rest is read with a longer timeout so it is not split.
+    """
     head = conn.recv(1)
     if not head:
         return None
+    idle = conn.gettimeout()
+    conn.settimeout(5.0)
+    try:
+        return read_rest(conn, head)
+    finally:
+        conn.settimeout(idle)
+
+
+def read_rest(conn, head):
     mult, length = 1, 0
     while True:
         b = conn.recv(1)
@@ -71,6 +84,8 @@ class FakeBroker:
         self.connack = connack
         self.connects = 0
         self.subscribes = 0
+        self.closed = 0
+        self.teardown = False
         self.stop = False
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -88,8 +103,10 @@ class FakeBroker:
             except socket.timeout:
                 continue
             except OSError:
-                return
+                pkt = None
             if pkt is None:
+                if not self.teardown:
+                    self.closed += 1
                 return
             ptype, body = pkt
             if ptype == 1:
@@ -153,6 +170,7 @@ def run_case(name, connack, nanomq_bin, workdir):
         # leave time for a reconnect loop to show up
         time.sleep(2.0)
     finally:
+        broker.teardown = True
         proc.terminate()
         try:
             proc.wait(timeout=10)
@@ -161,9 +179,12 @@ def run_case(name, connack, nanomq_bin, workdir):
             proc.wait()
         broker.close()
 
-    ok = broker.subscribes >= 1 and broker.connects == 1
+    # one connection that subscribed and stayed open until teardown
+    ok = (broker.subscribes >= 1 and broker.connects == 1
+          and broker.closed == 0)
     print(f"issue_2494 [{name}]: connects={broker.connects} "
-          f"subscribes={broker.subscribes} -> {'ok' if ok else 'FAIL'}")
+          f"subscribes={broker.subscribes} closed={broker.closed} "
+          f"-> {'ok' if ok else 'FAIL'}")
     if not ok and os.path.exists(log):
         with open(log, errors="replace") as f:
             for line in f.readlines()[-20:]:
