@@ -43,11 +43,17 @@ def find_nanomq():
     raise FileNotFoundError("nanomq binary not found (PATH, NANOMQ_BIN, build/nanomq)")
 
 
+class PacketTimeout(Exception):
+    """A packet started but did not complete in time."""
+
+
 def read_packet(conn):
     """Read one MQTT packet, return (type, body) or None on close.
 
-    Only the wait for the first byte may time out; once a packet has
-    started, the rest is read with a longer timeout so it is not split.
+    Only the wait for the first byte may time out and be retried. Once a
+    packet has started, the rest must arrive within 5 seconds; otherwise
+    PacketTimeout is raised and the connection counts as broken, since
+    the bytes read so far cannot be resumed.
     """
     head = conn.recv(1)
     if not head:
@@ -56,6 +62,8 @@ def read_packet(conn):
     conn.settimeout(5.0)
     try:
         return read_rest(conn, head)
+    except socket.timeout:
+        raise PacketTimeout() from None
     finally:
         conn.settimeout(idle)
 
@@ -102,22 +110,30 @@ class FakeBroker:
                 pkt = read_packet(conn)
             except socket.timeout:
                 continue
+            except (OSError, PacketTimeout):
+                pkt = None
+            try:
+                if pkt is not None:
+                    self.reply(conn, *pkt)
             except OSError:
                 pkt = None
             if pkt is None:
+                # EOF, a read or send error, or a stalled packet before
+                # teardown all mean the bridge lost this connection
                 if not self.teardown:
                     self.closed += 1
                 return
-            ptype, body = pkt
-            if ptype == 1:
-                self.connects += 1
-                conn.sendall(self.connack)
-            elif ptype == 8:
-                self.subscribes += 1
-                # SUBACK: packet id, no properties, granted QoS 0
-                conn.sendall(bytes([0x90, 0x04]) + body[:2] + b"\x00\x00")
-            elif ptype == 12:
-                conn.sendall(b"\xd0\x00")
+
+    def reply(self, conn, ptype, body):
+        if ptype == 1:
+            self.connects += 1
+            conn.sendall(self.connack)
+        elif ptype == 8:
+            self.subscribes += 1
+            # SUBACK: packet id, no properties, granted QoS 0
+            conn.sendall(bytes([0x90, 0x04]) + body[:2] + b"\x00\x00")
+        elif ptype == 12:
+            conn.sendall(b"\xd0\x00")
 
     def run(self):
         while not self.stop:
