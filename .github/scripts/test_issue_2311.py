@@ -192,11 +192,6 @@ def issue_2311_test():
             clients.append(subscribe_client(cid, subs))
         ok = run_checks()
         return ok
-    except Exception as e:
-        # report a failure instead of raising, so test.py still stops
-        # the shared broker
-        print(f"issue_2311: {type(e).__name__}: {e}")
-        return False
     finally:
         for c in clients:
             c.disconnect()
