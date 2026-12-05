@@ -2077,7 +2077,8 @@ get_metrics(http_msg *msg, kv **params, size_t param_num,
 }
 
 // Decode %XX escapes in a query value, since '#' in a topic filter can
-// only arrive encoded. Returns a new string, or NULL on a bad escape.
+// only arrive encoded. Returns a new string, or NULL on a bad escape or
+// an encoded NUL, which would silently cut the value short.
 static char *
 query_value_decode(const char *src)
 {
@@ -2099,7 +2100,11 @@ query_value_decode(const char *src)
 			return NULL;
 		}
 		char hex[3] = { src[i + 1], src[i + 2], '\0' };
-		dst[j++]    = (char) strtol(hex, NULL, 16);
+		dst[j]      = (char) strtol(hex, NULL, 16);
+		if (dst[j++] == '\0') {
+			nng_free(dst, len + 1);
+			return NULL;
+		}
 		i += 2;
 	}
 	dst[j] = '\0';

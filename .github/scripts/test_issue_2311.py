@@ -114,6 +114,20 @@ def expect(params, want):
     return ok
 
 
+def expect_raw(query_string, code):
+    # requests normalizes some escapes, so set the URL after preparing
+    # the request to send the query exactly as written
+    req = requests.Request("GET", BASE, auth=AUTH,
+                           headers={"Connection": "close"}).prepare()
+    req.url = f"{BASE}?{query_string}"
+    with requests.Session() as session:
+        r = session.send(req, timeout=5)
+    ok = r.status_code == code
+    print(f"issue_2311 ?{query_string} -> {r.status_code}: "
+          f"{'ok' if ok else 'FAIL'}")
+    return ok
+
+
 def expect_status(params, code):
     status, _ = query(params)
     ok = status == code
@@ -146,6 +160,8 @@ def run_checks():
     ok = expect_status({"qos": "3"}, 400) and ok
     ok = expect_status({"qos": "x"}, 400) and ok
     ok = expect_status({"unknown": "1"}, 400) and ok
+    # an encoded NUL must not cut the topic short
+    ok = expect_raw("topic=t2311/a%00x", 400) and ok
 
     # path clientid combined with query filters
     r = requests.get(f"{BASE}/c2311_a", params={"qos": "2"}, auth=AUTH,
@@ -176,6 +192,11 @@ def issue_2311_test():
             clients.append(subscribe_client(cid, subs))
         ok = run_checks()
         return ok
+    except Exception as e:
+        # report a failure instead of raising, so test.py still stops
+        # the shared broker
+        print(f"issue_2311: {type(e).__name__}: {e}")
+        return False
     finally:
         for c in clients:
             c.disconnect()
