@@ -29,6 +29,7 @@ from webhook_test import run_mqtt_fuzzer
 from repro_ws_oob_poc import websocket
 from test_issue_2246 import issue_2246_test
 from test_issue_2355 import issue_2355_test
+from test_issue_2311 import issue_2311_test
 
 nanomq_log_path = "/tmp/nanomq_test.log"
 nanomq_common_cmd = "nanomq start --conf ./.github/scripts/nanomq.conf --cacert etc/certs/cacert.pem --cert etc/certs/cert.pem --key etc/certs/key.pem --qos_duration 1 --log_level debug --log_stdout false"
@@ -226,6 +227,21 @@ if __name__=='__main__':
         print_nanomq_log()
         raise AssertionError
     print("issue_2355 test end")
+
+    # runs its own broker with its own HTTP port
+    print("issue_2311 test start")
+    try:
+        issue_2311_ok = issue_2311_test()
+    except Exception as e:
+        # an exception from setup or cleanup must still stop the broker
+        print(f"issue_2311: {type(e).__name__}: {e}")
+        issue_2311_ok = False
+    if not issue_2311_ok:
+        stop_nanomq()
+        print("issue_2311 test failed")
+        print_nanomq_log()
+        raise AssertionError
+    print("issue_2311 test end")
 
     time.sleep(3)
 
