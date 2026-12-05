@@ -230,7 +230,13 @@ if __name__=='__main__':
 
     # runs its own broker with its own HTTP port
     print("issue_2311 test start")
-    if False == issue_2311_test():
+    try:
+        issue_2311_ok = issue_2311_test()
+    except Exception as e:
+        # an exception from setup or cleanup must still stop the broker
+        print(f"issue_2311: {type(e).__name__}: {e}")
+        issue_2311_ok = False
+    if not issue_2311_ok:
         stop_nanomq()
         print("issue_2311 test failed")
         print_nanomq_log()
