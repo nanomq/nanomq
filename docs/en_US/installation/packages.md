@@ -38,13 +38,12 @@ You can select the appropriate installation version of NanoMQ based on your spec
 
 | Architecture | Debian Package (.deb) | RPM Package (.rpm) |
 | ------------ | --------------------- | ------------------ |
-| **amd64**    | Yes                   | No                 |
+| **x86_64 (amd64)** | Yes             | Yes                |
 | **arm64**    | Yes                   | Yes                |
 | **riscv64**  | Yes                   | Yes                |
 | **mips**     | Yes                   | Yes                |
 | **armhf**    | Yes                   | Yes                |
 | **armel**    | Yes                   | Yes                |
-| **X86_64**   | No                    | Yes                |
 
 ## Install with Apt source
 
