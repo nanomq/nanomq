@@ -60,6 +60,21 @@ endif()
 nanomq_test(webhook_test)
 nanomq_test(webhook_base62_test)
 nanomq_test(webhook_base64_test)
+if(NANOMQ_TESTS AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT BUILD_SHARED_LIBS)
+    add_executable(webhook_inproc_test webhook_inproc_test.c)
+    target_link_libraries(webhook_inproc_test nng)
+    target_include_directories(webhook_inproc_test PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/.."
+        "${CMAKE_CURRENT_SOURCE_DIR}/../include")
+    foreach(webhook_symbol nng_http_client_alloc nng_http_client_free
+            nng_http_client_connect nng_http_req_alloc
+            nng_http_conn_write_req nng_http_conn_close)
+        set_property(TARGET webhook_inproc_test APPEND_STRING PROPERTY
+            LINK_FLAGS " -Wl,--wrap=${webhook_symbol}")
+    endforeach()
+    add_test(NAME nanomq.webhook_inproc_test COMMAND webhook_inproc_test)
+    set_tests_properties(nanomq.webhook_inproc_test PROPERTIES TIMEOUT 60)
+endif()
 nanomq_test(http_server_test)
 nanomq_test(rest_pipe_snapshot_contract_test)
 if(NANOMQ_TESTS)

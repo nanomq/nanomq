@@ -54,11 +54,29 @@ static void hook_work_cb(void *arg);
 static nng_thread     *hook_thr;
 
 static void
+enqueue_msg_locked(hook_work *w, nng_msg *msg)
+{
+	int rv;
+
+	if (nng_lmq_full(w->lmq)) {
+		size_t lmq_cap = nng_lmq_cap(w->lmq);
+		if ((rv = nng_lmq_resize(
+		         w->lmq, lmq_cap + (lmq_cap / 2))) != 0) {
+			NANO_NNG_FATAL("nng_lmq_resize mem error", rv);
+		}
+	}
+	if (nng_lmq_put(w->lmq, msg) != 0) {
+		log_info("HTTP Request droppped");
+		nng_msg_free(msg);
+	}
+}
+
+static void
 send_msg(hook_work *w, nng_msg *msg)
 {
 	conf_web_hook   *conf   = w->conf;
-	nng_http_conn   *conn   = NULL;
 	nng_aio         *aio    = w->http_aio;
+	nng_http_client *client = NULL;
 	int              rv;
 
 	nng_mtx_lock(w->mtx);
@@ -71,28 +89,28 @@ send_msg(hook_work *w, nng_msg *msg)
 			return;
 		}
 	}
-	if (nng_aio_busy(aio)) {
-		if (nng_lmq_full(w->lmq)) {
-			size_t lmq_cap = nng_lmq_cap(w->lmq);
-			if ((rv = nng_lmq_resize(
-			         w->lmq, lmq_cap + (lmq_cap / 2))) != 0) {
-				NANO_NNG_FATAL("nng_lmq_resize mem error", rv);
+	if (w->busy) {
+		enqueue_msg_locked(w, msg);
+	} else {
+		if (!nng_lmq_empty(w->lmq)) {
+			enqueue_msg_locked(w, msg);
+			if ((rv = nng_lmq_get(w->lmq, &msg)) != 0) {
+				log_error("Webhook get msg from lmq failed: %s", nng_strerror(rv));
+				goto out;
 			}
 		}
-		if (nng_lmq_put(w->lmq, msg) != 0) {
-			log_info("HTTP Request droppped");
-			nng_msg_free(msg);
-		}
-	} else {
 		if ((rv = nng_http_client_alloc(&w->client, w->url)) != 0) {
 			log_error("init failed: %s\n", nng_strerror(rv));
+			nng_msg_free(msg);
 			goto out;
 		}
 		// Start connection process...
+		w->busy = true;
+		client  = w->client;
 		nng_aio_set_timeout(aio, conf->cancel_timeout);
 		nng_aio_set_msg(aio, msg);
 		nng_mtx_unlock(w->mtx);
-		nng_http_client_connect(w->client, aio);
+		nng_http_client_connect(client, aio);
 		return;
 	}
 
@@ -104,21 +122,23 @@ out:
 static void
 http_aio_cb(void *arg)
 {
-	struct hook_work *work = arg;
-	conf_web_hook    *conf = work->conf;
-	nng_lmq          *lmq  = work->lmq;
-	nng_msg          *msg  = NULL;
-	nng_aio          *aio  = work->http_aio;
-	nng_http_res     *res  = NULL;
+	struct hook_work *work   = arg;
+	conf_web_hook    *conf   = work->conf;
+	nng_lmq          *lmq    = work->lmq;
+	nng_msg          *msg    = NULL;
+	nng_aio          *aio    = work->http_aio;
+	nng_http_res     *res    = NULL;
+	nng_http_client  *client = NULL;
+	nng_http_conn    *conn   = NULL;
+	nng_http_req     *req    = NULL;
 	int               rv;
-	uint8_t type;
+	uint8_t           type;
 
 	nng_mtx_lock(work->mtx);
-	if((rv = nng_aio_result(work->http_aio)) != 0) {
+	if ((rv = nng_aio_result(work->http_aio)) != 0) {
 		log_warn("HTTP aio result error : %s", nng_strerror(rv));
 		msg = nng_aio_get_msg(work->http_aio);
 		if (msg != NULL) {
-			type = nng_msg_cmd_type(msg);
 			nng_aio_set_msg(work->http_aio, NULL);
 			nng_msg_free(msg);
 		}
@@ -140,15 +160,19 @@ http_aio_cb(void *arg)
 			nng_http_client_free(work->client);
 			work->client = NULL;
 		}
-		nng_mtx_unlock(work->mtx);
-		return;
+		if (rv == NNG_ECANCELED) {
+			work->busy = false;
+			nng_mtx_unlock(work->mtx);
+			return;
+		}
+		goto next;
 	}
 	msg = nng_aio_get_msg(aio);
 	nng_aio_set_msg(aio, NULL);
 
 	if (msg != NULL) {
 		type = nng_msg_cmd_type(msg);
-		
+
 		if (type == CMD_HTTPREQ) {
 			// Request body is sent successfully. For async webhook dispatch,
 			// treat this as completed and skip response parsing.
@@ -156,15 +180,20 @@ http_aio_cb(void *arg)
 
 			nng_msg_free(msg);
 			nng_aio_set_msg(work->http_aio, NULL);
-			nng_http_conn_close(work->conn);
-			work->conn = NULL;
-			nng_http_req_free(work->req);
-			work->req = NULL;
-			nng_http_client_free(work->client);
-			work->client = NULL;
-			nng_mtx_unlock(work->mtx);
+			if (work->conn) {
+				nng_http_conn_close(work->conn);
+				work->conn = NULL;
+			}
+			if (work->req) {
+				nng_http_req_free(work->req);
+				work->req = NULL;
+			}
+			if (work->client) {
+				nng_http_client_free(work->client);
+				work->client = NULL;
+			}
 			log_trace("HTTP Request succeed");
-			
+
 		} else if (type == CMD_HTTPRES) {
 			// In fire-and-forget mode we should not parse responses.
 			// Keep this as a defensive cleanup path if response read is reintroduced.
@@ -178,13 +207,18 @@ http_aio_cb(void *arg)
 
 			nng_msg_free(msg);
 			nng_aio_set_msg(work->http_aio, NULL);
-			nng_http_conn_close(work->conn);
-			work->conn = NULL;
-			nng_http_req_free(work->req);
-			work->req = NULL;
-			nng_http_client_free(work->client);
-			work->client = NULL;
-			nng_mtx_unlock(work->mtx);
+			if (work->conn) {
+				nng_http_conn_close(work->conn);
+				work->conn = NULL;
+			}
+			if (work->req) {
+				nng_http_req_free(work->req);
+				work->req = NULL;
+			}
+			if (work->client) {
+				nng_http_client_free(work->client);
+				work->client = NULL;
+			}
 			log_trace("HTTP Request succeed");
 
 		} else {
@@ -194,10 +228,11 @@ http_aio_cb(void *arg)
 			if (work->conn == NULL) {
 				log_error("webhook: get conn from aio output failed");
 				nng_msg_free(msg);
-				nng_http_client_free(work->client);
-				work->client = NULL;
-				nng_mtx_unlock(work->mtx);
-				return;
+				if (work->client) {
+					nng_http_client_free(work->client);
+					work->client = NULL;
+				}
+				goto next;
 			}
 
 			if ((rv = nng_http_req_alloc(&work->req, work->url)) != 0) {
@@ -205,10 +240,11 @@ http_aio_cb(void *arg)
 				nng_msg_free(msg);
 				nng_http_conn_close(work->conn);
 				work->conn = NULL;
-				nng_http_client_free(work->client);
-				work->client = NULL;
-				nng_mtx_unlock(work->mtx);
-				return;
+				if (work->client) {
+					nng_http_client_free(work->client);
+					work->client = NULL;
+				}
+				goto next;
 			}
 
 			for (size_t i = 0; i < conf->header_count; i++) {
@@ -222,8 +258,10 @@ http_aio_cb(void *arg)
 			nng_msg_set_cmd_type(msg, CMD_HTTPREQ);
 			nng_aio_set_timeout(aio, conf->cancel_timeout);
 			nng_aio_set_msg(aio, msg);
-			nng_http_conn_write_req(work->conn, work->req, aio);
+			conn = work->conn;
+			req  = work->req;
 			nng_mtx_unlock(work->mtx);
+			nng_http_conn_write_req(conn, req, aio);
 			return;
 		}
 	} else {
@@ -234,36 +272,36 @@ http_aio_cb(void *arg)
 			nng_aio_set_output(aio, 1, NULL);
 		}
 		log_info("NULL msg from webhook aio !!!!");
-		nng_mtx_unlock(work->mtx);
 	}
 
-	nng_mtx_lock(work->mtx);
+next:
 	if (!nng_lmq_empty(lmq)) {
 		// Send next webhook HTTP request.
 		if ((rv = nng_lmq_get(lmq, &msg)) != 0) {
 			log_error("Webhook get msg from lmq failed: %s", nng_strerror(rv));
+			work->busy = false;
 			nng_mtx_unlock(work->mtx);
 			return;
 		}
 		if ((rv = nng_http_client_alloc(&work->client, work->url)) != 0) {
 			log_error("init failed: %s\n", nng_strerror(rv));
 			nng_msg_free(msg);
+			work->busy = false;
 			nng_mtx_unlock(work->mtx);
 			return;
 		}
+		client = work->client;
 		nng_aio_set_timeout(work->http_aio, conf->cancel_timeout);
 		nng_aio_set_msg(work->http_aio, msg);
 		nng_mtx_unlock(work->mtx);
-		nng_http_client_connect(work->client, work->http_aio);
+		nng_http_client_connect(client, work->http_aio);
 	} else {
-		size_t lmq_len = nng_lmq_len(work->lmq);
+		size_t lmq_cap = nng_lmq_cap(work->lmq);
 		// try to reduce lmq cap
-		if (lmq_len > (NANO_LMQ_INIT_CAP * 2)) {
-			size_t lmq_cap = nng_lmq_cap(work->lmq);
-			if (lmq_cap > (lmq_len * 2)) {
-				nng_lmq_resize(work->lmq, lmq_cap / 2);
-			}
+		if (lmq_cap > (NANO_LMQ_INIT_CAP * 2)) {
+			nng_lmq_resize(work->lmq, lmq_cap / 2);
 		}
+		work->busy = false;
 		nng_mtx_unlock(work->mtx);
 	}
 }
