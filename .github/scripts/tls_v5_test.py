@@ -1,8 +1,6 @@
 #!/usr/bin/python3
-from cgi import test
 from curses import termattrs
 from operator import is_
-from re import S, T
 import subprocess
 import shlex
 import os
