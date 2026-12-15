@@ -7,6 +7,7 @@
 // found online at https://opensource.org/licenses/MIT.
 //
 
+#include <limits.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -1649,6 +1650,9 @@ handle_pub(nano_work *work, struct pipe_content *pipe_ct, uint8_t proto,
 	if (work->proto != PROTO_MQTT_BRIDGE || is_event) {
 		work->pub_packet = (struct pub_packet_struct *) nng_zalloc(
 		    sizeof(struct pub_packet_struct));
+		if (work->pub_packet == NULL) {
+			return NMQ_SERVER_BUSY;
+		}
 
 		result = decode_pub_message(work, proto);
 		if (NNG_MQTT_SUCCESS != result) {
@@ -1786,7 +1790,7 @@ handle_pub(nano_work *work, struct pipe_content *pipe_ct, uint8_t proto,
 					// Deny & ignore: drop the message but
 					// keep the connection.
 					log_warn("acl deny, ignore");
-					return NNG_MQTT_SUCCESS;
+					return NANO_PUBLISH_IGNORED;
 				}
 			} else {
 				log_debug("acl allow publish topic [%s]", topic);
@@ -2030,15 +2034,31 @@ encode_pub_message(
 				        uproperty[0], strlen(uproperty[0]),
 				        uproperty[1], strlen(uproperty[1]),
 				        false);
+				if (work->user_property == NULL) {
+					nng_strfree(uproperty[0]);
+					nng_strfree(uproperty[1]);
+					return false;
+				}
+				// Adopt the hook's strings without copying them again.
+				work->user_property->data.is_copy = true;
 
 				if (work->pub_packet->var_header.publish
 				        .properties == NULL) {
 					work->pub_packet->var_header.publish
 					    .properties = property_alloc();
+					if (work->pub_packet->var_header.publish
+					            .properties == NULL) {
+						property_free(work->user_property);
+						work->user_property = NULL;
+						return false;
+					}
 				}
 
 				property_append(work->pub_packet->var_header
 							.publish.properties, work->user_property);
+			} else {
+				nng_strfree(uproperty[0]);
+				nng_strfree(uproperty[1]);
 			}
 
 #endif
@@ -2142,7 +2162,7 @@ decode_pub_message(nano_work *work, uint8_t proto)
 {
 	uint32_t pos      = 0;
 	uint32_t used_pos = 0;
-	uint32_t len, len_of_varint;
+	int      len;
 	bool     is_copy = false;
 	uint8_t  remain_used_pos = 0;
 
@@ -2163,6 +2183,9 @@ decode_pub_message(nano_work *work, uint8_t proto)
 
 	uint8_t *msg_body = nng_msg_body(msg);
 	size_t   msg_len  = nng_msg_len(msg);
+	if (nng_msg_header_len(msg) < 2 || msg_len > INT_MAX) {
+		return PROTOCOL_ERROR;
+	}
 
 	pub_packet->fixed_header =
 	    *(struct fixed_header *) nng_msg_header(msg);
@@ -2187,7 +2210,7 @@ decode_pub_message(nano_work *work, uint8_t proto)
 		// variable header
 		// topic length
 		pub_packet->var_header.publish.topic_name.body =
-		    (char *) copyn_utf8_str(msg_body, &pos, (int *) &len, msg_len);
+		    (char *) copyn_utf8_str(msg_body, &pos, &len, (int) msg_len);
 		if (len >= 0) {
 			// topic could be NULL here (topic alias)
 			pub_packet->var_header.publish.topic_name.len = len;
@@ -2290,6 +2313,9 @@ decode_pub_message(nano_work *work, uint8_t proto)
 		if (pub_packet->payload.len > 0) {
 			pub_packet->payload.data =
 			    nng_zalloc(pub_packet->payload.len + 1);
+			if (pub_packet->payload.data == NULL) {
+				return NMQ_SERVER_BUSY;
+			}
 			memcpy(pub_packet->payload.data,
 			    (uint8_t *) (msg_body + pos),
 			    pub_packet->payload.len);

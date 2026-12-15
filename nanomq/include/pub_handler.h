@@ -16,6 +16,10 @@
 
 typedef uint32_t variable_integer;
 
+/* An ACL ignore skips forwarding and leaves the connection open.
+ * This internal result must never be sent as an MQTT reason code. */
+#define NANO_PUBLISH_IGNORED ((reason_code) 0x100)
+
 // MQTT Fixed header
 struct fixed_header {
 	// flag_bits

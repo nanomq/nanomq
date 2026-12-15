@@ -45,7 +45,7 @@ int plugin_hook_call(unsigned int point, void *data)
 {
 	for (int i = 0; i < cvector_size(g_hooks); i++) {
 		if (g_hooks[i]->point == point) {
-			return g_hooks[i]->cb(data);
+			return g_hooks[i]->cb != NULL ? g_hooks[i]->cb(data) : 0;
 		}
 	}
 

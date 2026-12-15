@@ -263,6 +263,7 @@ server_cb(void *arg)
 			} else {
 				// check notify msg of bridge
 				if (rv != NNG_ECONNSHUT || msg == NULL) {
+					if (msg != NULL) nng_msg_free(msg);
 					nng_ctx_recv(work->extra_ctx, work->aio);
 					break;
 				}
@@ -306,7 +307,10 @@ server_cb(void *arg)
 			nng_msg *decode_msg = NULL;
 			if (decode_common_mqtt_msg(&decode_msg, msg) != 0 ||
 			    nng_msg_get_type(decode_msg) != CMD_PUBLISH) {
-				conn_param_free(nng_msg_get_conn_param(decode_msg));
+				if (decode_msg != NULL) {
+					conn_param_free(nng_msg_get_conn_param(decode_msg));
+					nng_msg_free(decode_msg);
+				}
 				work->state = RECV;
 				nng_ctx_recv(work->extra_ctx, work->aio);
 				break;
@@ -374,15 +378,10 @@ server_cb(void *arg)
 		work->cparam    = nng_msg_get_conn_param(work->msg);
 		work->proto_ver = conn_param_get_protover(work->cparam);
 		work->flag      = nng_msg_cmd_type(msg);
+		// An ignored publish must not affect the next packet on this work.
+		work->code      = NNG_MQTT_SUCCESS;
 
-		if (work->flag == CMD_DISCONNECT) {
-			if (work->msg != NULL)
-				nng_msg_free(work->msg);
-			work->msg   = NULL;
-			work->state = RECV;
-			nng_ctx_recv(work->ctx, work->aio);
-			break;
-		} else if (work->flag == CMD_SUBSCRIBE) {
+		if (work->flag == CMD_SUBSCRIBE) {
 			smsg = work->msg;
 			work->msg_ret = NULL;
 
@@ -430,9 +429,18 @@ server_cb(void *arg)
 					work->msg = m;
 					work->pub_packet = (struct pub_packet_struct *) nng_zalloc(
 										sizeof(struct pub_packet_struct));
-					uint8_t ver = nng_mqtt_msg_get_publish_proto_version(work->msg);
-					// ver = ver == 0 ? work->proto_ver : ver;
-					if (NNG_MQTT_SUCCESS == decode_pub_message(work, ver)) {
+					// Decode the publisher's format before encoding for this subscriber.
+					uint8_t source_cmd = nng_msg_cmd_type(m);
+					uint8_t source_ver = MQTT_PROTOCOL_VERSION_v311;
+					if (source_cmd == CMD_PUBLISH_V5 ||
+					    source_cmd == CMD_PUBLISH_V5_RECV) {
+						source_ver = MQTT_PROTOCOL_VERSION_v5;
+					} else if (source_cmd == 0) {
+						// Older SQLite records lack the command byte.
+						source_ver = nng_mqtt_msg_get_publish_proto_version(m);
+					}
+					if (work->pub_packet != NULL &&
+					    NNG_MQTT_SUCCESS == decode_pub_message(work, source_ver)) {
 						// we simply change the msg itself
 						nng_msg *rmsg = NULL;
 						if (nng_msg_dup(&rmsg, work->msg) != 0) {
@@ -449,8 +457,10 @@ server_cb(void *arg)
 							nng_aio_set_msg(work->aio, rmsg);
 							nng_aio_set_prov_data(work->aio, &work->pid.id);
 							nng_ctx_send(work->ctx, work->aio);
-						} else
+						} else {
+							nng_msg_free(rmsg);
 							log_warn("encode retain msg failed!");
+						}
 					} else {
 						log_warn("decode retain msg failed!");
 					}
@@ -536,13 +546,18 @@ server_cb(void *arg)
 				nng_aio_set_msg(work->aio, rep_msg);
 				if (work->code == NNG_MQTT_SUCCESS)
 					work->state = WAIT;
-				else
+				else {
+					work->flag = 0;
 					work->state = SEND;
+				}
 				nng_ctx_send(work->extra_ctx, work->aio);
 				break;
 			}
 			if (work->code != NNG_MQTT_SUCCESS) {
-				if (work->proto != PROTO_MQTT_BROKER) {
+				// SEND cleans up without dispatching rejected publications.
+				work->flag = 0;
+				if (work->proto != PROTO_MQTT_BROKER ||
+				    work->code == NANO_PUBLISH_IGNORED) {
 					work->state = SEND;
 					nng_aio_finish(work->aio, 0);
 					break;
@@ -660,11 +675,18 @@ server_cb(void *arg)
 #if defined(SUPP_PLUGIN)
 			/* after bridge_handler which will dup user property */
 			if (work->user_property != NULL) {
-				property_remove(work->pub_packet->var_header
-							.publish.properties, work->user_property->id);
-				if (work->pub_packet->var_header.publish.properties != NULL) {
-					property_free(work->pub_packet->var_header.publish.properties);
+				/* USER_PROPERTY is repeatable. Unlink this exact plugin node,
+				 * keeping all client properties and the packet-owned head. */
+				property **link = &work->pub_packet->var_header.publish.properties;
+				while (*link != NULL && *link != work->user_property)
+					link = &(*link)->next;
+				if (*link != NULL) {
+					property *removed = *link;
+					*link = removed->next;
+					removed->next = NULL;
+					property_free(removed);
 				}
+				work->user_property = NULL;
 			}
 #endif
 		}
@@ -901,7 +923,7 @@ alloc_work(nng_socket sock)
 	struct work *w;
 	int          rv;
 
-	if ((w = nng_alloc(sizeof(*w))) == NULL) {
+	if ((w = nng_zalloc(sizeof(*w))) == NULL) {
 		NANO_NNG_FATAL("nng_alloc", NNG_ENOMEM);
 	}
 	if ((rv = nng_aio_alloc(&w->aio, server_cb, w)) != 0) {
@@ -912,6 +934,7 @@ alloc_work(nng_socket sock)
 	}
 
 	w->pipe_ct = nng_alloc(sizeof(struct pipe_content));
+	if (w->pipe_ct == NULL) NANO_NNG_FATAL("pipe content allocation", NNG_ENOMEM);
 	init_pipe_content(w->pipe_ct);
 	w->pub_packet = NULL;
 	w->node       = NULL;

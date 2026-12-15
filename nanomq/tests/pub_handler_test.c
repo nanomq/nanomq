@@ -9,6 +9,26 @@
 #include "nng/supplemental/nanolib/hash_table.h"
 #include "nng/protocol/mqtt/mqtt_parser.h" // conn_param_alloc/free
 
+static void
+test_pub_decode_lengths(void)
+{
+	struct pub_packet_struct packet = { 0 };
+	nano_work work = { .pub_packet = &packet };
+	const uint8_t header[] = { CMD_PUBLISH, 3 };
+	const uint8_t body[] = { 0, 2, 'x' }; // Topic truncated by one byte.
+	assert(nng_msg_alloc(&work.msg, 0) == 0);
+	assert(nng_msg_append(work.msg, body, sizeof(body)) == 0);
+	assert(nng_msg_header_append(work.msg, header, 1) == 0);
+	assert(decode_pub_message(&work, MQTT_PROTOCOL_VERSION_v311) ==
+	    PROTOCOL_ERROR);
+	assert(nng_msg_header_append(work.msg, header + 1, 1) == 0);
+	assert(decode_pub_message(&work, MQTT_PROTOCOL_VERSION_v311) ==
+	    PROTOCOL_ERROR);
+	assert(packet.var_header.publish.topic_name.body == NULL);
+	assert(packet.payload.data == NULL);
+	nng_msg_free(work.msg);
+}
+
 // Build a MQTT v5 PUBLISH message carrying an optional topic and a
 // TOPIC_ALIAS property: [topic][props: 0x23 alias u16][payload]
 static void
@@ -380,6 +400,7 @@ main()
 	nng_msg_free(truncated_pub_msg);
 	nng_free(work, sizeof(*work));
 
+	test_pub_decode_lengths();
 	test_handler_pub();
 	test_pub_v5_topic_alias_all_auth_disabled();
 	test_pub_v5_topic_alias_auth_enabled();
