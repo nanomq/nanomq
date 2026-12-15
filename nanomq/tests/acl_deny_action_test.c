@@ -9,7 +9,7 @@
  * deny_action = disconnect : a denied operation must return a non-SUCCESS
  * code (BANNED) so the broker closes the connection; a denied SUBSCRIBE
  * aborts before any later topic filter is installed.
- * deny_action = ignore    : a denied PUBLISH drops the message (SUCCESS,
+ * deny_action = ignore    : a denied PUBLISH drops the message (NANO_PUBLISH_IGNORED,
  * connection kept); a denied SUBSCRIBE filter gets reason code
  * NMQ_AUTH_SUB_ERROR in the SUBACK but allowed filters on the same packet
  * are still processed.
@@ -224,10 +224,10 @@ test_pub_deny_ignore(void)
 	conn_param *cp   = new_cparam(DENY_USER);
 	nano_work  *work = new_pub_work(c, cp, DENY_PUB_TOP);
 
-	// deny & ignore: message dropped but connection kept -> SUCCESS
+	// The broker must skip downstream processing and keep the connection.
 	reason_code rc = handle_pub(
 	    work, work->pipe_ct, MQTT_PROTOCOL_VERSION_v311, false);
-	assert(rc == NNG_MQTT_SUCCESS);
+	assert(rc == NANO_PUBLISH_IGNORED);
 
 	free_work(work);
 	conn_param_free(cp);

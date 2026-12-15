@@ -6,6 +6,7 @@
 // file was obtained (LICENSE.txt).  A copy of the license may also be
 // found online at https://opensource.org/licenses/MIT.
 //
+#include <string.h>
 #ifdef NANO_PLATFORM_WINDOWS
 #include <winsock.h>
 #else
@@ -111,91 +112,154 @@ out:
 static conn_param *
 create_cparam(const char *clientid, uint8_t proto_ver)
 {
-	conn_param *cparam;
-	conn_param_alloc(&cparam);
+	conn_param *cparam = NULL;
+	if (conn_param_alloc(&cparam) != 0) {
+		return NULL;
+	}
 	conn_param_set_clientid(cparam, clientid);
+	if (conn_param_get_clientid(cparam) == NULL) {
+		conn_param_free(cparam);
+		return NULL;
+	}
 	conn_param_set_proto_ver(cparam, proto_ver);
 	return cparam;
 }
 
-/**
- * Pair with encode_common_mqtt_msg
-*/
+/* Length-delimited fields from the HTTP/AWS internal envelope. */
+static bool
+common_field(const uint8_t **cursor, size_t *left,
+    const uint8_t **data, uint32_t *len)
+{
+	if (*left < 4) {
+		return false;
+	}
+	NNI_GET32(*cursor, *len);
+	*cursor += 4;
+	*left -= 4;
+	if (*len > *left) {
+		return false;
+	}
+	*data = *cursor;
+	*cursor += *len;
+	*left -= *len;
+	return true;
+}
+
 int
 decode_common_mqtt_msg(nng_msg **dest, nng_msg *src)
 {
-	nng_msg *msg;
-	int      rv = nng_mqtt_msg_alloc(&msg, 0);
+	int      rv  = NNG_EINVAL;
+	nng_msg *msg = NULL;
+	if (dest != NULL) {
+		*dest = NULL;
+	}
+	if (dest == NULL || src == NULL) {
+		goto done;
+	}
+	const uint8_t *p = nng_msg_body(src), *header, *body, *clientid;
+	size_t         left = nng_msg_len(src);
+	uint32_t       hlen, blen, clen;
+	if (!common_field(&p, &left, &header, &hlen) ||
+	    !common_field(&p, &left, &body, &blen) ||
+	    !common_field(&p, &left, &clientid, &clen) || left != 1 ||
+	    hlen < 2 || hlen > 5 || clen > UINT16_MAX ||
+	    memchr(clientid, 0, clen) != NULL) {
+		goto done;
+	}
+	uint8_t proto = *p;
+	if (proto != MQTT_PROTOCOL_VERSION_v311 &&
+	    proto != MQTT_PROTOCOL_VERSION_v5) {
+		goto done;
+	}
+	/* Check the fixed header before the MQTT decoder can inspect the body. */
+	uint32_t remaining = 0;
+	for (uint32_t i = 1; i < hlen; i++) {
+		uint8_t b = header[i];
+		if (((b & 0x80) != 0) != (i + 1 < hlen)) {
+			goto done;
+		}
+		remaining |= (uint32_t) (b & 0x7f) << ((i - 1) * 7);
+	}
+	if (remaining != blen) {
+		goto done;
+	}
+	if ((rv = nng_mqtt_msg_alloc(&msg, 0)) != 0 ||
+	    (rv = nng_msg_header_append(msg, header, hlen)) != 0 ||
+	    (rv = nng_msg_append(msg, body, blen)) != 0) {
+		goto done;
+	}
+	rv = proto == MQTT_PROTOCOL_VERSION_v5 ? nng_mqttv5_msg_decode(msg)
+	                                       : nng_mqtt_msg_decode(msg);
 	if (rv != 0) {
-		nng_msg_free(src);
-		return rv;
+		goto done;
 	}
-	uint8_t *ptr        = nng_msg_body(src);
-	uint32_t header_len = 0;
-	NNI_GET32(ptr, header_len);
-	ptr += 4;
-	nng_msg_header_append(msg, ptr, header_len);
-	ptr += header_len;
-	uint32_t body_len = 0;
-	NNI_GET32(ptr, body_len);
-	ptr += 4;
-	nng_msg_append(msg, ptr, body_len);
-	ptr += body_len;
-
-	uint32_t clientid_sz = 0;
-	NNI_GET32(ptr, clientid_sz);
-	ptr += 4;
-	char *clientid = nng_zalloc(clientid_sz + 1);
-	memcpy(clientid, ptr, clientid_sz);
-	ptr += clientid_sz;
-	uint8_t proto_ver = *(uint8_t *) ptr;
-
-	conn_param *cparam = create_cparam(clientid, proto_ver);
-	nng_free(clientid, clientid_sz + 1);
-
-	if (proto_ver == MQTT_PROTOCOL_VERSION_v5) {
-		nng_mqttv5_msg_decode(msg);
-	} else {
-		nng_mqtt_msg_decode(msg);
+	char *cid = nng_strndup((const char *) clientid, clen);
+	if (cid == NULL) {
+		rv = NNG_ENOMEM;
+		goto done;
 	}
-
-	nng_msg_set_conn_param(msg, cparam);
-
-	nng_msg_free(src);
+	conn_param *cp = create_cparam(cid, proto);
+	nng_strfree(cid);
+	if (cp == NULL) {
+		rv = NNG_ENOMEM;
+		goto done;
+	}
+	nng_msg_set_conn_param(msg, cp);
+	/* The transport pipe belongs to the REP peer. */
+	nng_msg_set_pipe(msg, (nng_pipe) { 0 });
 	*dest = msg;
-	return 0;
+	msg   = NULL;
+done:
+	nng_msg_free(msg);
+	nng_msg_free(src);
+	return rv;
 }
 
 int
 encode_common_mqtt_msg(
     nng_msg **dest, nng_msg *src, const char *clientid, uint8_t proto_ver)
 {
-	if (proto_ver == MQTT_PROTOCOL_VERSION_v5) {
-		nng_mqttv5_msg_encode(src);
-	} else {
-		nng_mqtt_msg_encode(src);
+	int      rv  = NNG_EINVAL;
+	nng_msg *msg = NULL;
+	if (dest != NULL) {
+		*dest = NULL;
 	}
-	nng_msg *msg;
-
-	size_t clientid_sz = strlen(clientid);
-
-	int rv;
-	if ((rv = nng_msg_alloc(&msg, 0)) != 0) {
-		nng_msg_free(src);
-		return rv;
+	if (dest == NULL || src == NULL || clientid == NULL) {
+		goto done;
 	}
-
-	nng_msg_append_u32(msg, nng_msg_header_len(src));
-	nng_msg_append(msg, nng_msg_header(src), nng_msg_header_len(src));
-	nng_msg_append_u32(msg, nng_msg_len(src));
-	nng_msg_append(msg, nng_msg_body(src), nng_msg_len(src));
-	nng_msg_append_u32(msg, clientid_sz);
-	nng_msg_append(msg, clientid, clientid_sz);
-	nng_msg_append(msg, &proto_ver, 1);
+	size_t clen = strlen(clientid);
+	if (clen > UINT16_MAX ||
+	    (proto_ver != MQTT_PROTOCOL_VERSION_v311 &&
+	        proto_ver != MQTT_PROTOCOL_VERSION_v5)) {
+		goto done;
+	}
+	rv = proto_ver == MQTT_PROTOCOL_VERSION_v5 ? nng_mqttv5_msg_encode(src)
+	                                           : nng_mqtt_msg_encode(src);
+	if (rv != 0) {
+		goto done;
+	}
+	size_t hlen = nng_msg_header_len(src);
+	size_t blen = nng_msg_len(src);
+	if (blen > UINT32_MAX) {
+		rv = NNG_EMSGSIZE;
+		goto done;
+	}
+	if ((rv = nng_msg_alloc(&msg, 0)) != 0 ||
+	    (rv = nng_msg_append_u32(msg, (uint32_t) hlen)) != 0 ||
+	    (rv = nng_msg_append(msg, nng_msg_header(src), hlen)) != 0 ||
+	    (rv = nng_msg_append_u32(msg, (uint32_t) blen)) != 0 ||
+	    (rv = nng_msg_append(msg, nng_msg_body(src), blen)) != 0 ||
+	    (rv = nng_msg_append_u32(msg, (uint32_t) clen)) != 0 ||
+	    (rv = nng_msg_append(msg, clientid, clen)) != 0 ||
+	    (rv = nng_msg_append(msg, &proto_ver, 1)) != 0) {
+		goto done;
+	}
 	*dest = msg;
-
+	msg   = NULL;
+done:
+	nng_msg_free(msg);
 	nng_msg_free(src);
-	return 0;
+	return rv;
 }
 
 static nng_mtx *log_file_mtx = NULL;

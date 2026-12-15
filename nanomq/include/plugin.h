@@ -19,6 +19,7 @@ struct nano_plugin {
 };
 
 enum hook_point {
+	/* The hook transfers ownership of both allocated strings in char *[2]. */
 	HOOK_USER_PROPERTY,
 };
 

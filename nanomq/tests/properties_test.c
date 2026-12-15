@@ -72,6 +72,7 @@ main()
 	// create nmq thread
 	conf = get_test_conf(ALL_FEATURE_CONF);
 	assert(conf != NULL);
+	conf->max_topic_alias = 16;
 	nng_thread_create(&nmq, (void *) broker_start_with_conf, (void *) conf);
 	nng_msleep(500); // wait a while before sub
 
@@ -91,6 +92,8 @@ main()
 	// pipe to pub (normal case)
 	p_pub = popen(cmd_pub, "r");
 	assert(p_pub != NULL);
+	rv = pclose(p_pub);
+	assert(rv == 0);
 
 	// check recv msg
 	memset(buf, 0, buf_size);
@@ -99,7 +102,6 @@ main()
 	assert(strncmp(buf, "message", 7) == 0);
 
 	test_env_kill_and_reap(pid_sub);
-	pclose(p_pub);
 	close(outfp);
 
 	broker_stop_for_test();

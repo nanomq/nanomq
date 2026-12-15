@@ -14,6 +14,7 @@ int nano_listen(nng_socket sid, const char *addr, nng_listener *lp, int flags,
     conf *conf, const char *mount_point);
 int init_listener_tls(nng_listener l, conf_tls *tls);
 
+/* Both adapters consume src on every return and clear *dest on failure. */
 extern int decode_common_mqtt_msg(nng_msg **dest, nng_msg *src);
 extern int encode_common_mqtt_msg(
     nng_msg **dest, nng_msg *src, const char *clientid, uint8_t proto_ver);
