@@ -54,6 +54,7 @@ struct client_opts {
 	bool             verbose;
 	size_t           parallel;
 	size_t           total_msg_count;
+	nng_atomic_u64 * publish_workers;
 	size_t           interval;
 	uint8_t          version;
 	char *           url;
@@ -461,7 +462,7 @@ static arg_usage properties_usage[] = {
 };
 
 struct work {
-	enum { INIT, RECV, RECV_WAIT, SEND_WAIT, SEND } state;
+	enum { INIT, RECV, RECV_WAIT, SEND } state;
 	nng_aio *    aio;
 	nng_msg *    msg;
 	nng_ctx      ctx;
@@ -1443,35 +1444,61 @@ out:
 #endif
 
 
-nng_msg *
+static nng_msg *
 publish_msg(client_opts *opt)
 {
-	// create a PUBLISH message
-	nng_msg *pubmsg;
+	nng_msg  *pubmsg;
 	property *props = NULL;
-	nng_mqtt_msg_alloc(&pubmsg, 0);
+	char     *line = NULL;
+	uint8_t  *payload = opt->msg;
+	size_t    length = opt->msg_len;
+	int       rv;
+
+	if (opt->stdin_line) {
+		size_t capacity = 0;
+		int64_t n = nano_getline(&line, &capacity, stdin);
+		if (n < 0) {
+			free(line);
+			if (!feof(stdin)) fatal("Failed to read publication from stdin");
+			return NULL;
+		}
+		payload = (uint8_t *) line;
+		length = (size_t) n;
+		if (length != 0 && line[length - 1] == '\n') length--;
+	}
+
+	if ((rv = nng_mqtt_msg_alloc(&pubmsg, 0)) != 0) {
+		free(line);
+		nng_fatal("nng_mqtt_msg_alloc", rv);
+	}
 	nng_mqtt_msg_set_packet_type(pubmsg, NNG_MQTT_PUBLISH);
 	nng_mqtt_msg_set_publish_qos(pubmsg, opt->qos);
 	nng_mqtt_msg_set_publish_retain(pubmsg, opt->retain);
-	if (opt->stdin_line) {
-		if (opt->msg)
-			free(opt->msg);
-		opt->msg = NULL;
-		opt->msg_len = 0;
-		size_t len;
-		if ((opt->msg_len = nano_getline((char**) &(opt->msg), &len, stdin)) == -1) {
-			console("Read line error!");
-		} 
-		opt->msg_len--;
+	if (length > UINT32_MAX ||
+	    (length && nng_mqtt_msg_set_publish_payload(pubmsg, payload, length) != 0) ||
+	    nng_mqtt_msg_set_publish_topic(pubmsg, opt->topic->val) != 0) {
+		free(line);
+		nng_mqtt_msg_free_publish_buf(pubmsg);
+		nng_msg_free(pubmsg);
+		fatal("Failed to create PUBLISH message");
 	}
-	nng_mqtt_msg_set_publish_payload(pubmsg, opt->msg, opt->msg_len);
-	nng_mqtt_msg_set_publish_topic(pubmsg, opt->topic->val);
-	if (opt->version == MQTT_PROTOCOL_VERSION_v5) {
+	free(line);
+	if (opt->version == MQTT_PROTOCOL_VERSION_v5 && opt->pub_properties) {
 		mqtt_property_dup(&props, opt->pub_properties);
 		nng_mqtt_msg_set_publish_property(pubmsg, props);
 	}
-
 	return pubmsg;
+}
+
+static void
+publish_done(struct work *work)
+{
+	// A faster worker must not close the socket while another is publishing.
+	if (nng_atomic_dec64_nv(work->opts->publish_workers) == 0) {
+		nng_msleep(500);
+		nng_socket_close(*work->sock);
+		exit(0);
+	}
 }
 
 void
@@ -1485,10 +1512,12 @@ client_cb(void *arg)
 	case INIT:
 		switch (work->opts->type) {
 		case PUB:
-			work->msg = publish_msg(work->opts);
-			nng_msg_clone(work->msg);
-			nng_aio_set_msg(work->aio, work->msg);
-			msg         = NULL;
+			if ((msg = publish_msg(work->opts)) == NULL) {
+				publish_done(work);
+				break;
+			}
+			// The protocol may mutate a PUBLISH when assigning its packet ID.
+			nng_aio_set_msg(work->aio, msg);
 			work->state = SEND;
 			nng_ctx_send(work->ctx, work->aio);
 			break;
@@ -1555,32 +1584,18 @@ client_cb(void *arg)
 
 	case SEND:
 		if ((rv = nng_aio_result(work->aio)) != 0) {
-			nng_msg_free(work->msg);
+			msg = nng_aio_get_msg(work->aio);
+			nng_aio_set_msg(work->aio, NULL);
+			nng_msg_free(msg);
 			nng_fatal("nng_send_aio", rv);
 		}
-
-		if (work->opts->stdin_line) {
+		if (work->opts->stdin_line || --work->msg_count > 0) {
 			work->state = INIT;
-			nng_sleep_aio(0, work->aio);
+			nng_sleep_aio(work->opts->stdin_line ? 0 : work->opts->interval,
+			    work->aio);
 		} else {
-			work->msg_count--;
-			if (work->msg_count > 0) {
-				nng_msg_clone(work->msg);
-				nng_aio_set_msg(work->aio, work->msg);
-				// nng_ctx_send(work->ctx, work->aio);
-				work->state = SEND_WAIT;
-				nng_sleep_aio(work->opts->interval, work->aio);
-			} else {
-				nng_msleep(500);
-				nng_socket_close(*work->sock);
-				exit(1);
-			}
+			publish_done(work);
 		}
-		break;
-
-	case SEND_WAIT:
-		work->state = SEND;
-		nng_ctx_send(work->ctx, work->aio);
 		break;
 
 	default:
@@ -1874,6 +1889,14 @@ client(int argc, char **argv, enum client_type type)
 		opts->version = 4;
 	}
 
+	if (type == PUB) {
+		if ((rv = nng_atomic_alloc64(&opts->publish_workers)) != 0) {
+			nng_fatal("nng_atomic_alloc64", rv);
+		}
+		nng_atomic_set64(opts->publish_workers,
+		    (uint64_t) opts->clients * opts->parallel);
+	}
+
 	struct connect_param **param =
 	    nng_zalloc(sizeof(struct connect_param *) * opts->clients);
 	nng_socket **socket = nng_zalloc(sizeof(nng_socket *) * opts->clients);
@@ -1959,6 +1982,7 @@ static void
 free_opts(void)
 {
 	if (opts) {
+		if (opts->publish_workers) nng_atomic_free64(opts->publish_workers);
 		if (opts->url) {
 			nng_strfree(opts->url);
 		}
