@@ -2081,6 +2081,89 @@ get_metrics(http_msg *msg, kv **params, size_t param_num,
 	return res;
 }
 
+// Decode %XX escapes in a query value, since '#' in a topic filter can
+// only arrive encoded. Returns a new string, or NULL on a bad escape or
+// an encoded NUL, which would silently cut the value short.
+static char *
+query_value_decode(const char *src)
+{
+	size_t len = strlen(src);
+	char  *dst = nng_alloc(len + 1);
+	size_t j   = 0;
+
+	if (dst == NULL) {
+		return NULL;
+	}
+	for (size_t i = 0; i < len; i++) {
+		if (src[i] != '%') {
+			dst[j++] = src[i];
+			continue;
+		}
+		if (i + 2 >= len || !isxdigit((unsigned char) src[i + 1]) ||
+		    !isxdigit((unsigned char) src[i + 2])) {
+			nng_free(dst, len + 1);
+			return NULL;
+		}
+		char hex[3] = { src[i + 1], src[i + 2], '\0' };
+		dst[j]      = (char) strtol(hex, NULL, 16);
+		if (dst[j++] == '\0') {
+			nng_free(dst, len + 1);
+			return NULL;
+		}
+		i += 2;
+	}
+	dst[j] = '\0';
+	char *out = nng_strdup(dst);
+	nng_free(dst, len + 1);
+	return out;
+}
+
+// Split "$share/<group>/<filter>" into the group and the filter.
+// Returns false for a topic that is not a shared subscription.
+static bool
+split_share_topic(const char *topic, const char **group, size_t *group_len,
+    const char **filter)
+{
+	const char *prefix = "$share/";
+	const char *slash;
+
+	if (strncmp(topic, prefix, strlen(prefix)) != 0) {
+		return false;
+	}
+	*group = topic + strlen(prefix);
+	if ((slash = strchr(*group, '/')) == NULL) {
+		return false;
+	}
+	*group_len = slash - *group;
+	*filter    = slash + 1;
+	return true;
+}
+
+static bool
+subscription_match(const char *topic, uint8_t qos, const char *want_topic,
+    int want_qos, const char *want_share)
+{
+	const char *group  = NULL;
+	const char *filter = topic;
+	size_t      glen   = 0;
+	bool        shared = split_share_topic(topic, &group, &glen, &filter);
+
+	if (want_qos >= 0 && qos != want_qos) {
+		return false;
+	}
+	if (want_share != NULL &&
+	    (!shared || strlen(want_share) != glen ||
+	        strncmp(group, want_share, glen) != 0)) {
+		return false;
+	}
+	// The topic may be given with or without the $share/<group>/ prefix.
+	if (want_topic != NULL && strcmp(topic, want_topic) != 0 &&
+	    strcmp(filter, want_topic) != 0) {
+		return false;
+	}
+	return true;
+}
+
 static http_msg
 get_subscriptions(
     http_msg *msg, kv **params, size_t param_num, const char *client_id)
@@ -2090,6 +2173,46 @@ get_subscriptions(
 
  	cJSON *res_obj   = NULL;
  	cJSON *data_info = NULL;
+	char  *q_client  = NULL;
+	char  *q_topic   = NULL;
+	char  *q_share   = NULL;
+	int    q_qos     = -1;
+
+	for (size_t i = 0; i < param_num; i++) {
+		char **slot = NULL;
+		if (strcmp(params[i]->key, "clientid") == 0) {
+			slot = &q_client;
+		} else if (strcmp(params[i]->key, "topic") == 0) {
+			slot = &q_topic;
+		} else if (strcmp(params[i]->key, "share") == 0) {
+			slot = &q_share;
+		} else if (strcmp(params[i]->key, "qos") == 0) {
+			if (strlen(params[i]->value) != 1 ||
+			    params[i]->value[0] < '0' ||
+			    params[i]->value[0] > '2') {
+				goto bad_request;
+			}
+			q_qos = params[i]->value[0] - '0';
+			continue;
+		} else {
+			goto bad_request;
+		}
+		if (*slot != NULL) {
+			nng_strfree(*slot);
+		}
+		if ((*slot = query_value_decode(params[i]->value)) == NULL) {
+			goto bad_request;
+		}
+	}
+	if (q_client != NULL) {
+		if (client_id != NULL && strcmp(client_id, q_client) != 0) {
+			// path and query name different clients: nothing matches
+			client_id = "";
+		} else {
+			client_id = q_client;
+		}
+	}
+
  	data_info        = cJSON_CreateArray();
  	res_obj          = cJSON_CreateObject();
 
@@ -2117,6 +2240,10 @@ get_subscriptions(
 		topic_queue *tq        = dbhash_copy_topic_queue(pt[i]->pipe);
 		topic_queue *reap_node = tq;
 		while (tq) {
+			if (!subscription_match(tq->topic ? tq->topic : "",
+			        tq->qos, q_topic, q_qos, q_share)) {
+				goto next_topic;
+			}
 			cJSON *subscribe = cJSON_CreateObject();
 			if (cid) {
 				cJSON_AddStringToObject(
@@ -2134,6 +2261,7 @@ get_subscriptions(
 			}
 			cJSON_AddNumberToObject(subscribe, "qos", tq->qos);
 			cJSON_AddItemToArray(data_info, subscribe);
+		next_topic:
 			tq = tq->next;
 			if (reap_node->topic != NULL) {
 				nng_strfree(reap_node->topic);
@@ -2162,7 +2290,16 @@ get_subscriptions(
 
 	cJSON_free(dest);
 	cJSON_Delete(res_obj);
+	nng_strfree(q_client);
+	nng_strfree(q_topic);
+	nng_strfree(q_share);
 	return res;
+
+bad_request:
+	nng_strfree(q_client);
+	nng_strfree(q_topic);
+	nng_strfree(q_share);
+	return error_response(msg, NNG_HTTP_STATUS_BAD_REQUEST, REQ_PARAM_ERROR);
 }
 
 #if defined(NNG_SUPP_SQLITE)  && defined(SUPP_RULE_ENGINE)

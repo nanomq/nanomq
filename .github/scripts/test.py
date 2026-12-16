@@ -29,6 +29,7 @@ from webhook_test import run_mqtt_fuzzer
 from repro_ws_oob_poc import websocket
 from test_issue_2246 import issue_2246_test
 from test_issue_2355 import issue_2355_test
+from test_issue_2311 import issue_2311_test
 from test_issue_2494 import issue_2494_test
 
 nanomq_log_path = "/tmp/nanomq_test.log"
@@ -228,6 +229,20 @@ if __name__=='__main__':
         raise AssertionError
     print("issue_2355 test end")
 
+    # runs its own broker with its own HTTP port
+    print("issue_2311 test start")
+    try:
+        issue_2311_ok = issue_2311_test()
+    except Exception as e:
+        # an exception from setup or cleanup must still stop the broker
+        print(f"issue_2311: {type(e).__name__}: {e}")
+        issue_2311_ok = False
+    if not issue_2311_ok:
+        stop_nanomq()
+        print("issue_2311 test failed")
+        print_nanomq_log()
+        raise AssertionError
+    print("issue_2311 test end")
     # runs its own broker and a fake remote broker on dedicated ports
     print("issue_2494 test start")
     if False == issue_2494_test():
