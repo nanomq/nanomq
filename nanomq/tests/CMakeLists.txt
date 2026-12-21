@@ -56,6 +56,12 @@ if(NANOMQ_TESTS)
     target_include_directories(broker_dup_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../../nng/src")
     target_compile_definitions(broker_dup_test PRIVATE
         NANOMQ_TEST_CERT_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../../etc/certs")
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT BUILD_SHARED_LIBS)
+        set_property(TARGET broker_dup_test PROPERTY C_STANDARD 11)
+        target_compile_definitions(broker_dup_test PRIVATE SESSION_FAULT_INJECTION)
+        set_property(TARGET broker_dup_test APPEND_STRING PROPERTY LINK_FLAGS
+            " -Wl,--wrap=nni_mqtt_subinfo_copy")
+    endif()
     set_tests_properties(nanomq.broker_dup_test PROPERTIES
         RUN_SERIAL TRUE SKIP_RETURN_CODE 77 TIMEOUT 240)
 endif()
