@@ -47,6 +47,60 @@ static property *will_property(conf_bridge_conn_will_properties *will_prop);
 
 static nng_thread *hybrid_thr;
 
+static void bridge_resend_cb(void *arg);
+
+static void
+bridge_aio_fini(conf_bridge_node *node)
+{
+	for (size_t i = 0; i < node->bridge_aio_count; ++i)
+		nng_aio_free(node->bridge_aio[i]);
+	nng_free(node->bridge_aio,
+	    node->bridge_aio_count * sizeof(*node->bridge_aio));
+	node->bridge_aio = NULL;
+	node->bridge_aio_count = 0;
+	nng_aio_free(node->resend_aio);
+	node->resend_aio = NULL;
+}
+
+// Publish the array only after all senders and the shared retry AIO exist.
+static int
+bridge_aio_init(conf_bridge_node *node, uint64_t count)
+{
+	if (count == 0 || count > SIZE_MAX / sizeof(*node->bridge_aio))
+		return NNG_EINVAL;
+	size_t size = (size_t) count;
+	nng_aio **aios = nng_zalloc(size * sizeof(*aios));
+	if (aios == NULL) return NNG_ENOMEM;
+	int rv = nng_aio_alloc(&node->resend_aio, bridge_resend_cb, node);
+	if (rv != 0) {
+		nng_free(aios, size * sizeof(*aios));
+		return rv;
+	}
+	for (size_t i = 0; i < size; ++i) {
+		if ((rv = nng_aio_alloc(&aios[i], bridge_send_cb, node)) != 0) {
+			while (i > 0) nng_aio_free(aios[--i]);
+			nng_free(aios, size * sizeof(*aios));
+			nng_aio_free(node->resend_aio);
+			node->resend_aio = NULL;
+			return rv;
+		}
+	}
+	node->bridge_aio = aios;
+	node->bridge_aio_count = size;
+	return 0;
+}
+
+// Called with node->mtx held. Leave the send to a task outside the pipe
+// notification. An in-flight resend will observe the new connected state.
+static void
+bridge_resend_on_connect(conf_bridge_node *node)
+{
+	if (!node->busy && node->ctx_msgs != NULL && !nng_lmq_empty(node->ctx_msgs)) {
+		node->busy = true;
+		nng_sleep_aio(0, node->resend_aio);
+	}
+}
+
 static int
 apply_sqlite_config(
     nng_socket *sock, conf *parent, conf_bridge_node *config,
@@ -330,20 +384,27 @@ nng_msg *
 bridge_publish_msg(const char *topic, uint8_t *payload, uint32_t len, bool dup,
     uint8_t qos, bool retain, property *props)
 {
-	int rv;
-
 	// create a PUBLISH message
 	nng_msg *pubmsg;
-	nng_mqtt_msg_alloc(&pubmsg, 0);
-	// we dont check rv only because this is already a valid msg from another broker
+	if (topic == NULL || topic[0] == '\0' || strlen(topic) > UINT16_MAX ||
+	    nng_mqtt_msg_alloc(&pubmsg, 0) != 0) {
+		property_free(props);
+		return NULL;
+	}
 	nng_mqtt_msg_set_packet_type(pubmsg, NNG_MQTT_PUBLISH);
 	nng_mqtt_msg_set_publish_dup(pubmsg, dup);
 	nng_mqtt_msg_set_publish_qos(pubmsg, qos);
 	nng_mqtt_msg_set_publish_retain(pubmsg, retain);
-	nng_mqtt_msg_set_publish_payload(pubmsg, payload, len);
-	nng_mqtt_msg_set_publish_topic(pubmsg, topic);
 	if (props) {
 		nng_mqtt_msg_set_publish_property(pubmsg, props);
+	}
+	// An empty retained PUBLISH clears the retained message.
+	if ((len != 0 && (payload == NULL ||
+	        nng_mqtt_msg_set_publish_payload(pubmsg, payload, len) != 0)) ||
+	    nng_mqtt_msg_set_publish_topic(pubmsg, topic) != 0) {
+		nng_mqtt_msg_free_publish_buf(pubmsg);
+		nng_msg_free(pubmsg);
+		return NULL;
 	}
 	log_debug("bridge: publish to '%s'", topic);
 
@@ -610,37 +671,58 @@ hybrid_tcp_disconnect_cb(nng_pipe p, nng_pipe_ev ev, void *arg)
 	nng_cv_wake1(bridge_arg->switch_cv);
 	nng_mtx_unlock(bridge_arg->switch_mtx);
 }
+
+// Send and resend callbacks read this handle under node->mtx. Publish the
+// replacement before retiring the old socket, whose close may run callbacks.
+static void
+hybrid_install_socket(bridge_param *param, nng_socket next, nng_dialer *dialer,
+    nng_mqtt_client *client)
+{
+	conf_bridge_node *node = param->config;
+	nng_mtx_lock(node->mtx);
+	nng_socket old = *param->sock;
+	nng_dialer *old_dialer = node->dialer;
+	if (old.id != 0) {
+		nng_sock_replace(old, next);
+	}
+	*param->sock = next;
+	param->client = client;
+	param->cancel_timeout = node->cancel_timeout;
+	node->dialer = dialer;
+	nng_mtx_unlock(node->mtx);
+
+	if (old.id != 0) nng_close(old);
+	if (old_dialer != NULL) nng_free(old_dialer, sizeof(*old_dialer));
+}
+
 static int
 hybrid_tcp_client(bridge_param *bridge_arg)
 {
-	int           rv;
-	nng_dialer    *dialer = (nng_dialer *) nng_zalloc(sizeof(*dialer));
-
-	nng_socket *new = (nng_socket *) nng_alloc(sizeof(nng_socket));
+	int               rv;
+	nng_dialer       *dialer = nng_zalloc(sizeof(*dialer));
 	conf_bridge_node *node = bridge_arg->config;
-	bool sock_opened = false;
+	nng_socket        next = NNG_SOCKET_INITIALIZER;
+	if (dialer == NULL) return NNG_ENOMEM;
 
 	if (node->proto_ver == MQTT_PROTOCOL_VERSION_v5) {
-		if ((rv = nng_mqttv5_client_open(new)) != 0) {
+		if ((rv = nng_mqttv5_client_open(&next)) != 0) {
 			log_error("Initializing mqttv5 client failed %d", rv);
 			goto error;
 		}
 	} else {
-		if ((rv = nng_mqtt_client_open(new)) != 0) {
+		if ((rv = nng_mqtt_client_open(&next)) != 0) {
 			log_error("Initializing mqtt client failed %d", rv);
 			goto error;
 		}
 	}
-	sock_opened = true;
 
-	apply_sqlite_config(new, bridge_arg->conf, node, "mqtt_client");
-	nng_socket_set_string(*new, NNG_OPT_SOCKNAME, node->name);
+	apply_sqlite_config(&next, bridge_arg->conf, node, "mqtt_client");
+	nng_socket_set_string(next, NNG_OPT_SOCKNAME, node->name);
 
-	if ((rv = nng_dialer_create(dialer, *new, node->address))) {
+	if ((rv = nng_dialer_create(dialer, next, node->address))) {
 		log_error("nng_dialer_create %d", rv);
 		goto error;
 	}
-	node->dialer = dialer;
 
 #ifdef NNG_SUPP_TLS
 	if (node->tls.enable) {
@@ -653,56 +735,42 @@ hybrid_tcp_client(bridge_param *bridge_arg)
 	}
 #endif
 
-	bridge_arg->client = nng_mqtt_client_alloc(*new, &send_callback, true);
+	nng_mqtt_client *client = nng_mqtt_client_alloc(next, &send_callback, true);
+	if (client == NULL) {
+		rv = NNG_ENOMEM;
+		goto error;
+	}
 
 	nng_msg *connmsg   = create_connect_msg(node);
 	bridge_arg->connmsg = connmsg;
 
-	nng_socket *tsock  = bridge_arg->sock;
-	if (tsock) {
-		nng_sock_replace(*tsock, *new);
-		nng_close(*tsock);
-		nng_free(tsock, sizeof(nng_socket));
-	}
-	node->sock                 = (void *) new;
-	bridge_arg->sock           = new;
-	bridge_arg->cancel_timeout = node->cancel_timeout;
 	// TCP bridge does not support hot update of connmsg
 	if (0 != nng_dialer_set_ptr(*dialer, NNG_OPT_MQTT_CONNMSG, connmsg)) {
 		log_warn("Error in updating connmsg");
 	}
-	if (0 != nng_socket_set_ptr(*new, NNG_OPT_MQTT_CONNMSG, connmsg)) {
+	if (0 != nng_socket_set_ptr(next, NNG_OPT_MQTT_CONNMSG, connmsg)) {
 		log_warn("Error in updating connmsg");
 	}
 	if (0 != nng_dialer_set_bool(
 	        *dialer, NNG_OPT_MQTT_NO_LOCAL_V4, node->no_local_v4)) {
 		log_warn("Error in updating MQTT Version");
 	}
-	nng_mqtt_set_connect_cb(*new, hybrid_tcp_connect_cb, bridge_arg);
-	nng_mqtt_set_disconnect_cb(*new, hybrid_tcp_disconnect_cb, bridge_arg);
+	nng_mqtt_set_connect_cb(next, hybrid_tcp_connect_cb, bridge_arg);
+	nng_mqtt_set_disconnect_cb(next, hybrid_tcp_disconnect_cb, bridge_arg);
 
-	if (node->enable) {
-		if (0 != (rv = nng_dialer_start(*dialer, NNG_FLAG_ALLOC))) {
-			log_error("nng dialer start failed %d", rv);
-			return rv;
-		}
+	hybrid_install_socket(bridge_arg, next, dialer, client);
+	if (node->enable && (rv = nng_dialer_start(*dialer, NNG_FLAG_ALLOC)) != 0) {
+		log_error("nng dialer start failed %d", rv);
+		nng_mtx_lock(node->mtx);
+		bridge_arg->client = NULL;
+		nng_mtx_unlock(node->mtx);
+		nng_mqtt_client_free(client, true);
+		return rv;
 	}
 	return 0;
-
 error:
-	if (node->dialer == dialer) {
-		nng_dialer_close(*dialer);
-		node->dialer = NULL;
-	}
-	if (dialer) {
-		nng_free(dialer, sizeof(*dialer));
-	}
-	if (new) {
-		if (sock_opened) {
-			nng_close(*new);
-		}
-		nng_free(new, sizeof(nng_socket));
-	}
+	if (next.id != 0) nng_close(next);
+	nng_free(dialer, sizeof(*dialer));
 	return rv;
 }
 
@@ -737,71 +805,67 @@ hybrid_quic_connect_cb(nng_pipe p, nng_pipe_ev ev, void *arg)
 static int
 hybrid_quic_client(bridge_param *bridge_arg)
 {
-	int           rv;
-	nng_dialer    *dialer = (nng_dialer *) nng_zalloc(sizeof(*dialer));;
-	log_info("Quic hybrid service start.");
+	int               rv;
+	nng_dialer       *dialer = nng_zalloc(sizeof(*dialer));
+	conf_bridge_node *node = bridge_arg->config;
+	nng_socket        next = NNG_SOCKET_INITIALIZER;
+	if (dialer == NULL) return NNG_ENOMEM;
 
-	// always alloc a new sock pointer in hybrid mode
-	nng_socket *new = (nng_socket *) nng_alloc(sizeof(nng_socket));
-	conf_bridge_node* node = bridge_arg->config;
-
-	// keepalive here is for QUIC only
 	if (node->proto_ver == MQTT_PROTOCOL_VERSION_v5) {
-		if ((rv = nng_mqttv5_quic_client_open(new)) != 0) {
+		if ((rv = nng_mqttv5_quic_client_open(&next)) != 0) {
 			log_error("Initializing mqttv5 QUIC client failed %d", rv);
-			return rv;
+			goto error;
 		}
 	} else {
-		if ((rv = nng_mqtt_quic_client_open(new)) != 0) {
+		if ((rv = nng_mqtt_quic_client_open(&next)) != 0) {
 			log_error("Initializing mqtt quic client failed %d", rv);
-			return rv;
+			goto error;
 		}
 	}
 
-	apply_sqlite_config(new, bridge_arg->conf, node, "mqtt_quic_client");
-	nng_socket_set_string(*new, NNG_OPT_SOCKNAME, node->name);
+	apply_sqlite_config(&next, bridge_arg->conf, node, "mqtt_quic_client");
+	nng_socket_set_string(next, NNG_OPT_SOCKNAME, node->name);
 
-	if ((rv = nng_dialer_create(dialer, *new, node->address))) {
+	if ((rv = nng_dialer_create(dialer, next, node->address))) {
 		log_error("dialer create failed %d", rv);
-		return rv;
+		goto error;
 	}
-	node->dialer = dialer;
 
-	bridge_arg->client = nng_mqtt_client_alloc(*new, &send_callback, true);
+	nng_mqtt_client *client = nng_mqtt_client_alloc(next, &send_callback, true);
+	if (client == NULL) {
+		rv = NNG_ENOMEM;
+		goto error;
+	}
 
 	nng_msg *connmsg   = create_connect_msg(node);
 	bridge_arg->connmsg = connmsg;
 
 	nng_atomic_set_bool(bridge_arg->quic_subscribed, false);
 
-	nng_socket *tsock  = bridge_arg->sock;
-	if (tsock) {
-		nng_sock_replace(*tsock, *new);
-		nng_close(*tsock);
-		nng_free(tsock, sizeof(nng_socket));
-	}
-	node->sock                 = (void *) new;
-	bridge_arg->sock           = new;
-	bridge_arg->cancel_timeout = node->cancel_timeout;
-
 	// TCP bridge does not support hot update of connmsg
 	nng_dialer_set_ptr(*dialer, NNG_OPT_MQTT_CONNMSG, connmsg);
-	nng_socket_set_ptr(*new, NNG_OPT_MQTT_CONNMSG, connmsg);
+	nng_socket_set_ptr(next, NNG_OPT_MQTT_CONNMSG, connmsg);
 	nng_dialer_set_bool(*dialer, NNG_OPT_MQTT_NO_LOCAL_V4, node->no_local_v4);
-	nano_set_quic_config(new, node, dialer);
-	nng_mqtt_set_connect_cb(*new, hybrid_quic_connect_cb, bridge_arg);
-	nng_mqtt_set_disconnect_cb(*new, hybrid_quic_disconnect_cb, bridge_arg);
+	nano_set_quic_config(&next, node, dialer);
+	nng_mqtt_set_connect_cb(next, hybrid_quic_connect_cb, bridge_arg);
+	nng_mqtt_set_disconnect_cb(next, hybrid_quic_disconnect_cb, bridge_arg);
 
-	if (node->enable) {
-		rv = nng_dialer_start(*dialer, NNG_FLAG_ALLOC);
-		if (rv != 0) {
-			log_error("nng dialer start failed %d", rv);
-			return rv;
-		}
+	hybrid_install_socket(bridge_arg, next, dialer, client);
+	if (node->enable && (rv = nng_dialer_start(*dialer, NNG_FLAG_ALLOC)) != 0) {
+		log_error("nng dialer start failed %d", rv);
+		nng_mtx_lock(node->mtx);
+		bridge_arg->client = NULL;
+		nng_mtx_unlock(node->mtx);
+		nng_mqtt_client_free(client, true);
+		return rv;
 	}
-
 	return 0;
+error:
+	if (next.id != 0) nng_close(next);
+	nng_free(dialer, sizeof(*dialer));
+	return rv;
 }
+
 #endif
 
 static int
@@ -830,10 +894,6 @@ hybrid_cb(void *arg)
 	bridge_param *bridge_arg = arg;
 	conf_bridge_node *node = bridge_arg->config;
 
-	if (node->hybrid_servers == NULL) {
-		log_error("Wrong hybrid server setting, abort!");
-		return;
-	}
 	int rv = nng_mtx_alloc(&bridge_arg->switch_mtx);
 	if (rv != 0) {
 		NANO_NNG_FATAL("nng_mtx_alloc mem error", rv);
@@ -844,24 +904,22 @@ hybrid_cb(void *arg)
 		NANO_NNG_FATAL("nng_cv_alloc mem error", rv);
 		return;
 	}
-	// uint32_t aio_cnt = bridge_arg->conf->parallel + node->parallel;
-	// alloc an AIO for each ctx bridging use only
-	node->bridge_aio = nng_alloc(bridge_arg->conf->total_ctx * sizeof(nng_aio *));
+	if ((rv = bridge_aio_init(node, bridge_arg->conf->total_ctx)) != 0)
+		NANO_NNG_FATAL("bridge sender allocation", rv);
 
-	for (uint32_t num = 0; num < bridge_arg->conf->total_ctx; num++) {
-		if ((rv = nng_aio_alloc(&node->bridge_aio[num], NULL, node)) != 0) {
-			NANO_NNG_FATAL("bridge_aio nng_aio_alloc", rv);
-		}
-	}
+	cvector_insert(node->hybrid_servers, 0, nng_strdup(node->address));
 	char **addrs = node->hybrid_servers;
-	cvector_insert(addrs, 0, strdup(node->address));
 	int    addrslen = cvector_size(addrs);
 	int    idx = -1;
 	for (;;) {
 		// Get next bridge node
-		nng_socket *tsock = bridge_arg->sock;
 		idx = (idx + 1) % addrslen;
-		node->address = addrs[idx];
+		char *address = nng_strdup(addrs[idx]);
+		if (address == NULL) NANO_NNG_FATAL("hybrid bridge address", NNG_ENOMEM);
+		nng_mtx_lock(node->mtx);
+		nng_strfree(node->address);
+		node->address = address;
+		nng_mtx_unlock(node->mtx);
 		log_warn("!! Bridge has switched to [%d]%s", idx, node->address);
 
 		if (0 == strncmp(node->address, tcp_scheme, strlen(tcp_scheme)) ||
@@ -879,19 +937,17 @@ hybrid_cb(void *arg)
 		} else {
 			log_error("Unsupported bridge protocol.");
 		}
-		if (bridge_arg->exec_cv) {
-			nng_mtx_lock(bridge_arg->exec_mtx);
-			nng_cv_wake1(bridge_arg->exec_cv);
-			nng_mtx_unlock(bridge_arg->exec_mtx);
-		}
+		nng_mtx_lock(bridge_arg->exec_mtx);
+		if (bridge_arg->exec_cv) nng_cv_wake1(bridge_arg->exec_cv);
+		nng_mtx_unlock(bridge_arg->exec_mtx);
 		nng_mtx_lock(bridge_arg->switch_mtx);
 		nng_cv_wait(bridge_arg->switch_cv);
 		nng_mtx_unlock(bridge_arg->switch_mtx);
-		// Free bridge client
-		if (bridge_arg->client) {
-			nng_mqtt_client_free(bridge_arg->client, true);
-			bridge_arg->client = NULL;
-		}
+		nng_mtx_lock(node->mtx);
+		nng_mqtt_client *client = bridge_arg->client;
+		bridge_arg->client = NULL;
+		nng_mtx_unlock(node->mtx);
+		if (client != NULL) nng_mqtt_client_free(client, true);
 	}
 
 	log_warn("Hybrid thread is done");
@@ -904,6 +960,7 @@ hybrid_cb(void *arg)
 int
 hybrid_bridge_client(nng_socket *sock, conf *config, conf_bridge_node *node)
 {
+	if (node->hybrid_servers == NULL || node->address == NULL) return NNG_EINVAL;
 	bridge_param *bridge_arg = NULL;
 	if ((bridge_arg = nng_zalloc(sizeof(bridge_param))) == NULL) {
 		log_error("memory error in allocating bridge client");
@@ -940,17 +997,21 @@ hybrid_bridge_client(nng_socket *sock, conf *config, conf_bridge_node *node)
 		goto error;
 	}
 
+	// Hold the mutex until the wait begins so the first signal cannot be lost.
+	node->bridge_arg = bridge_arg;
+	nng_mtx_lock(bridge_arg->exec_mtx);
 	rv = nng_thread_create(&hybrid_thr, hybrid_cb, (void *)bridge_arg);
 	if (rv != 0) {
+		nng_mtx_unlock(bridge_arg->exec_mtx);
+		node->bridge_arg = NULL;
 		NANO_NNG_FATAL("nng_thread_create", rv);
 		goto error;
 	}
 
-	nng_mtx_lock(bridge_arg->exec_mtx);
 	nng_cv_wait(bridge_arg->exec_cv);
-	nng_mtx_unlock(bridge_arg->exec_mtx);
 	nng_cv_free(bridge_arg->exec_cv);
 	bridge_arg->exec_cv = NULL;
+	nng_mtx_unlock(bridge_arg->exec_mtx);
 	return 0;
 
 error:
@@ -1045,18 +1106,7 @@ bridge_quic_connect_cb(nng_pipe p, nng_pipe_ev ev, void *arg)
 	if (addr)
 		free(addr);
 
-	if (!node->busy) {
-		nng_socket       *socket;
-		nng_msg *msg = NULL;
-		socket = node->sock;
-		if (nng_lmq_get(node->ctx_msgs, &msg) == 0) {
-			log_debug("resending cached msg from broker ctx");
-			nng_aio_set_msg(node->resend_aio, msg);
-			nng_aio_set_timeout(node->resend_aio, node->cancel_timeout);
-			nng_send_aio(*socket, node->resend_aio);
-			node->busy = true;
-		}
-	}
+	bridge_resend_on_connect(node);
 	nng_mtx_unlock(node->mtx);
 }
 
@@ -1179,27 +1229,30 @@ static int
 bridge_quic_client(nng_socket *sock, conf *config, conf_bridge_node *node, bridge_param *bridge_arg)
 {
 	int           rv;
-	nng_dialer    *dialer = (nng_dialer *) nng_zalloc(sizeof(*dialer));;
+	nng_dialer    *dialer = (nng_dialer *) nng_zalloc(sizeof(*dialer));
+	bool          sock_opened = false;
 	log_debug("Quic bridge service start.\n");
 
+	if (dialer == NULL) return NNG_ENOMEM;
 	if (node->proto_ver == MQTT_PROTOCOL_VERSION_v5) {
 		if ((rv = nng_mqttv5_quic_client_open(sock)) != 0) {
 			log_error("Initializing mqttv5 quic client failed %d", rv);
-			return rv;
+			goto error;
 		}
 	} else {
 		if ((rv = nng_mqtt_quic_client_open(sock)) != 0) {
 			log_error("Initializing mqtt quic client failed %d", rv);
-			return rv;
+			goto error;
 		}
 	}
 
+	sock_opened = true;
 	apply_sqlite_config(sock, config, node, "mqtt_quic_client");
 	nng_socket_set_string(*sock, NNG_OPT_SOCKNAME, node->name);
 
 	if ((rv = nng_dialer_create(dialer, *sock, node->address))) {
 		log_error("nng_dialer_create failed %d", rv);
-		return rv;
+		goto error;
 	}
 	node->dialer = dialer;
 
@@ -1212,6 +1265,10 @@ bridge_quic_client(nng_socket *sock, conf *config, conf_bridge_node *node, bridg
 		nng_socket_set_bool(*sock, NNG_OPT_QUIC_ENABLE_MULTISTREAM, true);
 	}
 	bridge_arg->client = nng_mqtt_client_alloc(*sock, &send_callback, true);
+	if (bridge_arg->client == NULL) {
+		rv = NNG_ENOMEM;
+		goto error;
+	}
 	bridge_arg->cancel_timeout = node->cancel_timeout;
 
 	// create a CONNECT message
@@ -1235,10 +1292,27 @@ bridge_quic_client(nng_socket *sock, conf *config, conf_bridge_node *node, bridg
 
 	if (node->enable) {
 		rv = nng_dialer_start(*dialer, NNG_FLAG_NONBLOCK);
-		if (rv != 0)
+		if (rv != 0) {
 			log_error("nng dialer start failed %d", rv);
+			goto error;
+		}
 	}
-
+	return 0;
+error:
+	if (bridge_arg->client != NULL) {
+		nng_mqtt_client_free(bridge_arg->client, true);
+		bridge_arg->client = NULL;
+	}
+	if (node->dialer == dialer) {
+		nng_dialer_close(*dialer);
+		node->dialer = NULL;
+	}
+	if (dialer != NULL) {
+		nng_free(dialer, sizeof(*dialer));
+	}
+	if (sock_opened) {
+		nng_close(*sock);
+	}
 	return rv;
 }
 #endif
@@ -1304,18 +1378,7 @@ bridge_tcp_connect_cb(nng_pipe p, nng_pipe_ev ev, void *arg)
 		log_info("No subscriptions were set.");
 	}
 
-	if (!node->busy) {
-		nng_socket       *socket;
-		nng_msg *msg = NULL;
-		socket = node->sock;
-		if (nng_lmq_get(node->ctx_msgs, &msg) == 0) {
-			log_debug("resending cached msg from broker ctx");
-			nng_aio_set_msg(node->resend_aio, msg);
-			nng_aio_set_timeout(node->resend_aio, node->cancel_timeout);
-			nng_send_aio(*socket, node->resend_aio);
-			node->busy = true;
-		}
-	}
+	bridge_resend_on_connect(node);
 	nng_mtx_unlock(node->mtx);
 }
 
@@ -1482,6 +1545,7 @@ bridge_tcp_client(nng_socket *sock, conf *config, conf_bridge_node *node, bridge
 	nng_dialer    *dialer = (nng_dialer *) nng_zalloc(sizeof(*dialer));
 	bool          sock_opened = false;
 
+	if (dialer == NULL) return NNG_ENOMEM;
 	if (node->proto_ver == MQTT_PROTOCOL_VERSION_v5) {
 		if ((rv = nng_mqttv5_client_open(sock)) != 0) {
 			log_error("nng_mqttv5_client_open failed %d", rv);
@@ -1540,12 +1604,16 @@ bridge_tcp_client(nng_socket *sock, conf *config, conf_bridge_node *node, bridge
 		         node->tls.cert, node->tls.key, node->tls.key_password,
 		         node->tls.sni, node->tls.verify_peer)) != 0) {
 			log_error("init_dialer_tls failed %d", rv);
-			return rv;
+			goto error;
 		}
 	}
 #endif
 
 	bridge_arg->client = nng_mqtt_client_alloc(*sock, &send_callback, true);
+	if (bridge_arg->client == NULL) {
+		rv = NNG_ENOMEM;
+		goto error;
+	}
 	// set retry interval
 	nng_duration retry = node->resend_interval;
 	nng_socket_set_ms(*sock, NNG_OPT_MQTT_RETRY_INTERVAL, retry);
@@ -1574,11 +1642,15 @@ bridge_tcp_client(nng_socket *sock, conf *config, conf_bridge_node *node, bridge
 		rv = nng_dialer_start(*dialer, NNG_FLAG_NONBLOCK);
 		if (rv != 0) {
 			log_error("nng dialer start failed %d", rv);
-			return rv;
+			goto error;
 		}
 	}
 	return 0;
 error:
+	if (bridge_arg->client != NULL) {
+		nng_mqtt_client_free(bridge_arg->client, true);
+		bridge_arg->client = NULL;
+	}
 	if (node->dialer == dialer) {
 		nng_dialer_close(*dialer);
 		node->dialer = NULL;
@@ -1603,52 +1675,40 @@ bridge_can_send(conf_bridge_node *node)
 	return nng_atomic_get_bool(node->connected);
 }
 
-void
-bridge_send_cb(void *arg)
+// Only a resend completion may release the shared AIO. A normal worker
+// completion can start draining a queue, but cannot interrupt a resend.
+static void
+bridge_resend_next_locked(conf_bridge_node *node)
 {
-	int rv;
-	nng_msg *msg = NULL;
-	nng_aio          *aio;
-	conf_bridge_node *node = arg;
-	nng_mtx          *mtx  = node->mtx;
-	nng_socket       *socket;
-	// EAGAIN means msg cache failed
-	log_debug("bridge to %s msg sent", node->address);
-	nng_mtx_lock(mtx);
-	socket = node->sock;
-	if (!node->busy && bridge_can_send(node))
-		if (nng_lmq_get(node->ctx_msgs, &msg) == 0) {
-			log_debug("resending cached msg from broker ctx");
-			nng_aio_set_msg(node->resend_aio, msg);
-			nng_aio_set_timeout(node->resend_aio, node->cancel_timeout);
-			nng_send_aio(*socket, node->resend_aio);
-			node->busy = true;
-		}
-	nng_mtx_unlock(mtx);
+	nng_msg *msg;
+	if (node->busy || node->ctx_msgs == NULL || !bridge_can_send(node) ||
+	    nng_lmq_get(node->ctx_msgs, &msg) != 0)
+		return;
+	node->busy = true;
+	nng_aio_set_msg(node->resend_aio, msg);
+	nng_aio_set_timeout(node->resend_aio, node->cancel_timeout);
+	nng_send_aio(*(nng_socket *) node->sock, node->resend_aio);
 }
 
 void
+bridge_send_cb(void *arg)
+{
+	conf_bridge_node *node = arg;
+	nng_mtx_lock(node->mtx);
+	bridge_param *param = node->bridge_arg;
+	if (param->pending_sends > 0) param->pending_sends--;
+	bridge_resend_next_locked(node);
+	nng_mtx_unlock(node->mtx);
+}
+
+static void
 bridge_resend_cb(void *arg)
 {
-	int rv;
-	nng_msg *msg = NULL;
-	nng_aio          *aio;
 	conf_bridge_node *node = arg;
-	nng_mtx          *mtx  = node->mtx;
-	nng_socket       *socket;
-	nng_mtx_lock(mtx);
-	socket = node->sock;
+	nng_mtx_lock(node->mtx);
 	node->busy = false;
-	if (bridge_can_send(node) && nng_lmq_get(node->ctx_msgs, &msg) == 0) {
-		log_debug("resending cached msg at resend cb");
-		nng_aio_set_msg(node->resend_aio, msg);
-		nng_aio_set_timeout(node->resend_aio, node->cancel_timeout);
-		nng_send_aio(*socket, node->resend_aio);
-		node->busy = true;
-	} else {
-		node->busy = false;
-	}
-	nng_mtx_unlock(mtx);
+	bridge_resend_next_locked(node);
+	nng_mtx_unlock(node->mtx);
 }
 
 // let bridge client sub to topics according to config file
@@ -1685,41 +1745,37 @@ bridge_client(nng_socket *sock, conf *config, conf_bridge_node *node)
 	if (reload_lock == NULL) {
 		nng_mtx_alloc(&reload_lock);
 	}
-	// alloc an AIO for each ctx bridging use only
-	node->bridge_aio = nng_alloc(config->total_ctx * sizeof(nng_aio *));
-	if ((rv = nng_aio_alloc(
-		         &node->resend_aio, bridge_resend_cb, node)) != 0) {
-			NANO_NNG_FATAL("bridge_aio nng_aio_alloc", rv);
+	if ((rv = bridge_aio_init(node, config->total_ctx)) != 0) {
+		nng_atomic_free_bool(bridge_arg->quic_subscribed);
+		nng_atomic_free_bool(bridge_arg->reloading);
+		nng_free(bridge_arg, sizeof(bridge_param));
+		return rv;
 	}
 	node->sock = (void *) sock;
 	node->bridge_arg = (void *) bridge_arg;
 
 	if (0 == strncmp(node->address, tcp_scheme, strlen(tcp_scheme)) ||
 	    0 == strncmp(node->address, tls_scheme, strlen(tls_scheme))) {
-		bridge_tcp_client(sock, config, node, bridge_arg);
+		rv = bridge_tcp_client(sock, config, node, bridge_arg);
 #if defined(SUPP_QUIC)
 	} else if (0 == strncmp(node->address, quic_scheme, strlen(quic_scheme))) {
-		bridge_quic_client(sock, config, node, bridge_arg);
+		rv = bridge_quic_client(sock, config, node, bridge_arg);
 #endif
 	} else {
+		log_error("Unsupported bridge protocol.\n");
+		rv = NNG_EINVAL;
+	}
+	if (rv != 0) {
 		nng_atomic_free_bool(bridge_arg->quic_subscribed);
 		nng_atomic_free_bool(bridge_arg->reloading);
-		nng_aio_free(node->resend_aio);
+		bridge_aio_fini(node);
 		nng_free(bridge_arg, sizeof(bridge_param));
-		log_error("Unsupported bridge protocol.\n");
-		return -1;
+		node->bridge_arg = NULL;
+		node->sock = NULL;
+		return rv;
 	}
 
-
-	uint32_t num;
-	for ( num = 0; num < config->total_ctx; num++ ) {
-		if ((rv = nng_aio_alloc(
-		         &node->bridge_aio[num], bridge_send_cb, node)) != 0) {
-			NANO_NNG_FATAL("bridge_aio nng_aio_alloc", rv);
-		} else {
-		}
-	}
-	log_debug("parallel %d", num);
+	log_debug("bridge sender slots %zu", node->bridge_aio_count);
 	return 0;
 }
 
@@ -2057,128 +2113,140 @@ bridge_sub_handler(nano_work *work)
 void
 bridge_pub_handler(nano_work *work)
 {
-	int      rv    = 0;
-	property *props = NULL;
-	uint32_t  index = work->work_id;
-	mqtt_string *topic;
+	size_t    index = work->work_id;
 
-	// Or we just exclude all topic with $?
+	// Skip $SYS topics
 	if ((work->pub_packet->var_header.publish.topic_name.len > strlen("$SYS")) &&
-		strncmp(work->pub_packet->var_header.publish.topic_name.body, "$SYS", strlen("$SYS")) == 0) {
+	    strncmp(work->pub_packet->var_header.publish.topic_name.body, "$SYS", strlen("$SYS")) == 0) {
 		return;
 	}
-	topic = nng_zalloc(sizeof(*topic));
+
 	for (size_t t = 0; t < work->config->bridge.count; t++) {
 		conf_bridge_node *node = work->config->bridge.nodes[t];
-		nng_mtx_lock(node->mtx);	// reload toggles enable under node->mtx
-		if (node->enable) {
-			for (size_t i = 0; i < node->forwards_count; i++) {
-				rv = 0;
-				topic->body = work->pub_packet->var_header.publish.topic_name.body;
-				topic->len  = work->pub_packet->var_header.publish.topic_name.len;
-				log_debug("local topic %s topic %s", node->forwards_list[i]->local_topic, topic->body);
-				if (topic_filter(node->forwards_list[i]->local_topic,
-							(const char *)topic->body)) {
-					work->state = SEND;
+		nng_mtx_lock(node->mtx);
+		if (!node->enable) {
+			nng_mtx_unlock(node->mtx);
+			continue;
+		}
+		bridge_param *param = node->bridge_arg;
+		if (node->bridge_aio == NULL || index >= node->bridge_aio_count ||
+		    node->bridge_aio[index] == NULL || param == NULL) {
+			log_error("bridge work index %zu outside sender capacity %zu",
+			    index, node->bridge_aio_count);
+			nng_mtx_unlock(node->mtx);
+			continue;
+		}
 
-					nng_msg *bridge_msg = NULL;
-					if (work->proto_ver == MQTT_PROTOCOL_VERSION_v5 &&
-						node->proto_ver == MQTT_PROTOCOL_VERSION_v5) {
-						mqtt_property_dup(
-						    &props, work->pub_packet->var_header.publish.properties);
-					}
-					if (node->forwards_list[i]->remote_topic_len != 0) {
-						char *new_topic = generate_repub_topic(
-						    node->forwards_list[i],
-						    topic->body, false);
-						topic->body = new_topic;
-						topic->len  = strlen(new_topic);
-						rv = NNG_STAT_STRING;
-					}
-					if (node->forwards_list[i]->prefix != NULL) {
-						char *tmp = topic->body;
-						topic->body =
-							nng_strnins(topic->body, node->forwards_list[i]->prefix,
-										topic->len, node->forwards_list[i]->prefix_len);
-						topic->len = strlen(topic->body);
-						if (rv == NNG_STAT_STRING)
-							nng_free(tmp, strlen(tmp));
-						else
-							rv = NNG_STAT_STRING;	//mark it for free
-					}
-					if (node->forwards_list[i]->suffix != NULL) {
-						char *tmp = topic->body;
-						topic->body =
-							nng_strncat(topic->body, node->forwards_list[i]->suffix,
-										topic->len, node->forwards_list[i]->suffix_len);
-						topic->len = strlen(topic->body);
-						if (rv == NNG_STAT_STRING)
-							nng_free(tmp, strlen(tmp));
-						else
-							rv = NNG_STAT_STRING;	//mark it for free
-					}
-					uint8_t retain;
-					uint8_t qos;
-					retain = node->forwards_list[i]->retain == NO_RETAIN
-					    ? work->pub_packet->fixed_header.retain
-					    : node->forwards_list[i]->retain;
-					qos = node->forwards_list[i]->qos == NO_QOS
-					    ? work->pub_packet->fixed_header.qos
-					    : node->forwards_list[i]->qos;
-					bridge_msg = bridge_publish_msg(
-					    topic->body,
-					    work->pub_packet->payload.data,
-					    work->pub_packet->payload.len,
-					    work->pub_packet->fixed_header.dup,
-					    qos, retain, props);
-					if (rv == NNG_STAT_STRING) {
-						nng_free(topic->body,strlen(topic->body));
-					}
+		for (size_t i = 0; i < node->forwards_count; i++) {
+			topics *topic_map = node->forwards_list[i];
 
-					node->proto_ver == MQTT_PROTOCOL_VERSION_v5
-					    ? nng_mqttv5_msg_encode(bridge_msg)
-					    : nng_mqtt_msg_encode(bridge_msg);
+			const char *local_topic = topic_map->local_topic;
+			mqtt_string *pub_topic = &work->pub_packet->var_header.publish.topic_name;
 
-					nng_socket *socket = node->sock;
+			if (!topic_filter(local_topic, pub_topic->body)) {
+				continue;
+			}
 
-					// what if send qos msg failed?
-					// nanosdk deal with fail send and close the pipe
-					if (nng_aio_busy(node->bridge_aio[index]) ||
-					    !bridge_can_send(node)) {
-						if (qos == 0) {
-							nng_msg_free(bridge_msg);
-							log_warn(
-								"bridging to %s aio busy! "
-								"msg lost! Ctx: %d drop qos 0 msg",
-								node->address, work->ctx.id);
-						} else if (node->ctx_msgs != NULL) {
-							// pass index of aio via timestamp;
-							if (nng_lmq_full(node->ctx_msgs)) {
-								log_warn("Cached Message in ctx_msgs is lost!");
-								nng_msg *tmsg = NULL;
-								if (nng_lmq_get(node->ctx_msgs, &tmsg) == 0)
-									nng_msg_free(tmsg);
-							}
-							if (nng_lmq_put(node->ctx_msgs, bridge_msg) != 0) {
-								log_warn("Msg lost! put msg to ctx_msgs failed!");
-								nng_msg_free(bridge_msg);
-							} else {
-								log_debug("msg cached in mem lmq!");
-							}
-						}
-					} else {
-						nng_aio_set_timeout(node->bridge_aio[index],
-											node->cancel_timeout);
-						nng_aio_set_msg(node->bridge_aio[index], bridge_msg);
-						// switch to nng_ctx_send!
-						nng_send_aio(*socket, node->bridge_aio[index]);
-					}
-					rv = NNG_MQTT_SUCCESS;
+			work->state = SEND;
+
+			// Keep the original topic borrowed unless a mapping replaces it.
+			char *mapped = NULL;
+			char *topic = pub_topic->body;
+			if (topic_map->remote_topic_len != 0) {
+				mapped = generate_repub_topic(topic_map, topic, false);
+				if (mapped == NULL) continue;
+				topic = mapped;
+			}
+			if (topic_map->prefix != NULL || topic_map->suffix != NULL) {
+				size_t len = strlen(topic);
+				size_t pre = topic_map->prefix ? topic_map->prefix_len : 0;
+				size_t post = topic_map->suffix ? topic_map->suffix_len : 0;
+				if (len > UINT16_MAX || pre > UINT16_MAX - len ||
+				    post > UINT16_MAX - len - pre) {
+					nng_strfree(mapped);
+					continue;
 				}
+				char *full = nng_alloc(pre + len + post + 1);
+				if (full == NULL) {
+					nng_strfree(mapped);
+					continue;
+				}
+				if (pre) memcpy(full, topic_map->prefix, pre);
+				memcpy(full + pre, topic, len);
+				if (post) memcpy(full + pre + len, topic_map->suffix, post);
+				full[pre + len + post] = '\0';
+				nng_strfree(mapped);
+				topic = mapped = full;
+			}
+
+			property *node_props = NULL;
+			property *props = work->pub_packet->var_header.publish.properties;
+			if (work->proto_ver == MQTT_PROTOCOL_VERSION_v5 &&
+			    node->proto_ver == MQTT_PROTOCOL_VERSION_v5 && props != NULL &&
+			    mqtt_property_dup(&node_props, props) != 0) {
+				nng_strfree(mapped);
+				continue;
+			}
+			uint8_t retain = (topic_map->retain == NO_RETAIN)
+			                 ? work->pub_packet->fixed_header.retain
+			                 : topic_map->retain;
+			uint8_t qos    = (topic_map->qos == NO_QOS)
+			                 ? work->pub_packet->fixed_header.qos
+			                 : topic_map->qos;
+
+			// Create message (node_props ownership is taken here!)
+			nng_msg *bridge_msg = bridge_publish_msg(
+			    topic,
+			    work->pub_packet->payload.data,
+			    work->pub_packet->payload.len,
+			    work->pub_packet->fixed_header.dup,
+			    qos, retain, node_props);
+
+			nng_strfree(mapped);
+			if (bridge_msg == NULL) continue;
+
+			int encode_rv = node->proto_ver == MQTT_PROTOCOL_VERSION_v5 ?
+			    nng_mqttv5_msg_encode(bridge_msg) : nng_mqtt_msg_encode(bridge_msg);
+			if (encode_rv != 0) {
+				nng_msg_free(bridge_msg);
+				continue;
+			}
+
+			nng_socket *socket = node->sock;
+			if (nng_aio_busy(node->bridge_aio[index]) ||
+			    !bridge_can_send(node)) {
+				if (qos == 0) {
+					nng_msg_free(bridge_msg);
+					log_warn(
+						"bridging to %s aio busy! "
+						"msg lost! Ctx: %d drop qos 0 msg",
+						node->address, work->ctx.id);
+				} else if (node->ctx_msgs != NULL) {
+					if (nng_lmq_full(node->ctx_msgs)) {
+						log_warn("Cached Message in ctx_msgs is lost!");
+						nng_msg *tmsg = NULL;
+						if (nng_lmq_get(node->ctx_msgs, &tmsg) == 0)
+							nng_msg_free(tmsg);
+					}
+					if (nng_lmq_put(node->ctx_msgs, bridge_msg) != 0) {
+						log_warn("Msg lost! put msg to ctx_msgs failed!");
+						nng_msg_free(bridge_msg);
+					} else if (param->pending_sends == 0) {
+						// A worker AIO stays busy briefly after its callback
+						// unlocks. No later completion will wake this queue.
+						bridge_resend_next_locked(node);
+					}
+				} else {
+					nng_msg_free(bridge_msg);
+				}
+			} else {
+				nng_aio_set_timeout(node->bridge_aio[index],
+									node->cancel_timeout);
+				nng_aio_set_msg(node->bridge_aio[index], bridge_msg);
+				param->pending_sends++;
+				nng_send_aio(*socket, node->bridge_aio[index]);
 			}
 		}
 		nng_mtx_unlock(node->mtx);
 	}
-	nng_free(topic, sizeof(topic));
-	return;
 }

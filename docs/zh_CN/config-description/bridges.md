@@ -118,7 +118,7 @@ bridges.mqtt.emqx1 = {
   - `retain_as_publish`：MQTTV5可选特性，Retain As Published。
   - `retain_handling`：MQTTV5可选特性，Retain Handling。
 - `max_parallel_processes`：接客户端并发数。
-- `max_send_queue_len`：最大发送队列长度。
+- `max_send_queue_len` 设置每个桥接节点的内存发送队列容量，默认可缓存 24 条消息。设为 0 可关闭该队列。重连后会自动补发队列中的 QoS 1 和 QoS 2 消息。队列已满时，新消息会替换最早入队的消息。
 - `max_recv_queue_len`：最大接收队列长度。
 
 ### **MQTT 5** 

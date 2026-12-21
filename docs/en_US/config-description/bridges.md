@@ -147,7 +147,7 @@ This configuration enables NanoMQ to establish an MQTT over TCP bridge connectio
   :::
 
 - `max_parallel_processes`: Specifies the maximum number of parallel processes for handling outstanding requests.
-- `max_send_queue_len`: Specifies the maximum number of messages that can be queued for sending. Since 0.23.1, It also takes effect while TCP connection is explicitly closed, which gurantees no msg lost till cache queue is full.
+- `max_send_queue_len` sets the capacity of each bridge’s in-memory send queue. The default is 24 messages. Set it to 0 to disable this queue. The bridge automatically retries queued QoS 1 and 2 messages after reconnecting. When the queue is full, the oldest message is discarded to make room for a new one.
 - `max_recv_queue_len`: Specifies the maximum number of messages that can be queued for processing. 
 
 ### **MQTT 5** 

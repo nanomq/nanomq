@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <signal.h>
 #include <errno.h>
+#include <limits.h>
 
 #include "nng/mqtt/mqtt_client.h"
 #include "nng/exchange/exchange_client.h"
@@ -1038,7 +1039,7 @@ broker_release_workers(
 
 	for (size_t t = 0; t < conf->bridge.count; t++) {
 		conf_bridge_node *node = conf->bridge.nodes[t];
-		size_t            aio_count = conf->total_ctx;
+		size_t            aio_count = node->bridge_aio_count;
 
 		for (size_t i = 0; i < aio_count; i++) {
 			nng_aio_stop(node->bridge_aio[i]);
@@ -1050,6 +1051,8 @@ broker_release_workers(
 			nng_aio_free(node->bridge_aio[i]);
 		}
 		nng_free(node->bridge_aio, aio_count * sizeof(nng_aio *));
+		node->bridge_aio = NULL;
+		node->bridge_aio_count = 0;
 		nng_aio_free(node->resend_aio);
 		node->resend_aio = NULL;
 	}
@@ -1060,16 +1063,41 @@ broker_release_workers(
 	nng_free(works, num_work * sizeof(struct work *));
 }
 
+/* work_id indexes the works and bridge AIO arrays; it is not an NNG ctx id.
+ * Existing initialization loops use int/uint32_t, so reject counts they
+ * cannot represent before arithmetic, allocation, or indexing. */
+static void
+broker_add_work_count(conf *cfg, size_t *works, uint64_t count, unsigned aio_per_work)
+{
+	uint64_t limit = INT_MAX;
+	if (limit > SIZE_MAX / sizeof(void *)) limit = SIZE_MAX / sizeof(void *);
+	if (*works > limit || cfg->total_ctx > limit || aio_per_work == 0 ||
+	    count > limit - *works ||
+	    count > (limit - cfg->total_ctx) / aio_per_work) {
+		NANO_NNG_FATAL("broker context count exceeds supported range", NNG_EINVAL);
+	}
+	*works += (size_t) count;
+	cfg->total_ctx += count * aio_per_work;
+}
+
+static void
+broker_check_work_range(size_t first, uint64_t count, size_t capacity)
+{
+	if (first > capacity || count > capacity - first)
+		NANO_NNG_FATAL("broker work range exceeds allocated capacity", NNG_EINVAL);
+}
+
 int
 broker(conf *nanomq_conf)
 {
 	int        rv, i;
-	uint64_t   num_work;
+	size_t     num_work;
 	nng_socket sock;
 	nng_socket *bridge_sock;
 	// add the num of other proto
-	nanomq_conf->total_ctx = nanomq_conf->parallel;		// match with num of aio
-	num_work = nanomq_conf->parallel;					// match with num of works
+	nanomq_conf->total_ctx = 0;
+	num_work = 0;
+	broker_add_work_count(nanomq_conf, &num_work, nanomq_conf->parallel, 1);
 
 #ifdef ACL_SUPP
 	// Publish the initial ACL snapshot and initialize the hazard registry
@@ -1171,16 +1199,14 @@ broker(conf *nanomq_conf)
 		}
 		// set 4 ctx for HTTP as default
 		if (nanomq_conf->http_server.enable) {
-			nanomq_conf->total_ctx += HTTP_CTX_NUM;
-			num_work += HTTP_CTX_NUM;
+			broker_add_work_count(nanomq_conf, &num_work, HTTP_CTX_NUM, 1);
 		}
 	}
 	log_debug("HTTP init finished");
 
 #if defined(SUPP_ICEORYX)
 	// This is for iceoryx
-	nanomq_conf->total_ctx += HTTP_CTX_NUM;
-	num_work += HTTP_CTX_NUM;
+	broker_add_work_count(nanomq_conf, &num_work, HTTP_CTX_NUM, 1);
 #endif
 
 	// Hook service
@@ -1194,8 +1220,7 @@ broker(conf *nanomq_conf)
 		for (size_t t = 0; t < nanomq_conf->bridge.count; t++) {
 			conf_bridge_node *node = nanomq_conf->bridge.nodes[t];
 			// each bridge ctx is init with a broker ctx
-			nanomq_conf->total_ctx += node->parallel * 2;
-			num_work += node->parallel;
+			broker_add_work_count(nanomq_conf, &num_work, node->parallel, 2);
 		}
 
 #if defined(SUPP_AWS_BRIDGE)
@@ -1203,8 +1228,7 @@ broker(conf *nanomq_conf)
 			log_debug("AWS bridgging service initialization");
 			conf_bridge_node *node =
 			    nanomq_conf->aws_bridge.nodes[c];
-			nanomq_conf->total_ctx += node->parallel * 2;
-			num_work += node->parallel;
+			broker_add_work_count(nanomq_conf, &num_work, node->parallel, 2);
 		}
 #endif
 		log_trace("total ctx num: %ld", nanomq_conf->total_ctx);
@@ -1217,8 +1241,7 @@ broker(conf *nanomq_conf)
 				continue;
 			}
 			// Only need ctx for SUB side. one node as one ctx.
-			num_work += 1;
-			nanomq_conf->total_ctx += 1;
+			broker_add_work_count(nanomq_conf, &num_work, 1, 1);
 		}
 	}
 	// init bridging client
@@ -1231,23 +1254,27 @@ broker(conf *nanomq_conf)
 		}
 		for (size_t t = 0; t < nanomq_conf->bridge.count; t++) {
 			conf_bridge_node *node = nanomq_conf->bridge.nodes[t];
-			node->sock = (nng_socket *) nng_alloc(
-				sizeof(nng_socket));
+			node->sock = nng_zalloc(sizeof(nng_socket));
+			if (node->sock == NULL) NANO_NNG_FATAL("bridge socket allocation", NNG_ENOMEM);
 #if defined(SUPP_QUIC)
 			if (node->hybrid) {
-				hybrid_bridge_client(node->sock, nanomq_conf, node);
+				rv = hybrid_bridge_client(node->sock, nanomq_conf, node);
 			} else {
-				bridge_client(node->sock, nanomq_conf, node);
+				rv = bridge_client(node->sock, nanomq_conf, node);
 			}
 #else
-			bridge_client(node->sock, nanomq_conf, node);
+			rv = bridge_client(node->sock, nanomq_conf, node);
 #endif
+			if (rv != 0) NANO_NNG_FATAL("bridge client initialization", rv);
 		}
 		log_debug("bridge init finished");
 	}
 
 	// CTX for MQTT Broker service
+	if (num_work == 0 || nanomq_conf->total_ctx < num_work)
+		NANO_NNG_FATAL("invalid broker work count", NNG_EINVAL);
 	struct work **works = nng_zalloc(num_work * sizeof(struct work *));
+	if (works == NULL) NANO_NNG_FATAL("broker works allocation", NNG_ENOMEM);
 	// create broker ctx
 	for (i = 0; i < nanomq_conf->parallel; i++) {
 		works[i] = proto_work_init(sock, inproc_sock,
@@ -1264,6 +1291,7 @@ broker(conf *nanomq_conf)
 		for (size_t t = 0; t < nanomq_conf->bridge.count; t++) {
 			conf_bridge_node *node = nanomq_conf->bridge.nodes[t];
 			bridge_sock = node->sock;
+			broker_check_work_range(tmp, node->parallel, num_work);
 			for (i = tmp; i < (tmp + node->parallel); i++) {
 				works[i] = proto_work_init(sock,
 					*bridge_sock, PROTO_MQTT_BRIDGE,
@@ -1277,6 +1305,7 @@ broker(conf *nanomq_conf)
 #if defined(SUPP_AWS_BRIDGE)
 		for (size_t t = 0; t < nanomq_conf->aws_bridge.count; t++) {
 			conf_bridge_node *node = nanomq_conf->aws_bridge.nodes[t];
+			broker_check_work_range(tmp, node->parallel, num_work);
 			for (i = tmp; i < (tmp + node->parallel); i++) {
 				works[i] =
 					proto_work_init(sock, inproc_sock,
@@ -1307,6 +1336,7 @@ broker(conf *nanomq_conf)
 
 	// create iceoryx ctx
 	log_debug("iceoryx context init");
+	broker_check_work_range(tmp, HTTP_CTX_NUM, num_work);
 	for (i = tmp; i < tmp + HTTP_CTX_NUM; i++) {
 		works[i] = proto_work_init(sock, iceoryx_sock,
 		    PROTO_ICEORYX_BRIDGE, db, db_ret, nanomq_conf);
@@ -1318,6 +1348,7 @@ broker(conf *nanomq_conf)
 	// create http server ctx
 	if (nanomq_conf->http_server.enable) {
 		log_debug("http context init");
+		broker_check_work_range(tmp, HTTP_CTX_NUM, num_work);
 		for (i = tmp; i < tmp + HTTP_CTX_NUM; i++) {
 			works[i] = proto_work_init(sock, inproc_sock,
 			    PROTO_HTTP_SERVER, db, db_ret, nanomq_conf);
@@ -1332,6 +1363,7 @@ broker(conf *nanomq_conf)
 			if (!nanomq_conf->nng_proxy.snodes[t]->enable) {
 				continue;
 			}
+			broker_check_work_range(i, 1, num_work);
 			works[i]          = proto_work_init(sock,
 			    nanomq_conf->nng_proxy.snodes[t]->sub_sock,
 				PROTO_NNG_BRIDGE,
@@ -1343,6 +1375,7 @@ broker(conf *nanomq_conf)
 		}
 		tmp = i;
 	}
+	if (tmp != num_work) NANO_NNG_FATAL("broker work count mismatch", NNG_EINVAL);
 	// init nng_proxy pub, but without ctx
 	if (nanomq_conf->nng_proxy.pub_enable) {
 		for (size_t i = 0; i < nanomq_conf->nng_proxy.pub_count; i++) {
@@ -1857,9 +1890,18 @@ broker_parse_opts(int argc, char **argv, conf *config)
 	while ((rv = nng_opts_parse(argc, argv, cmd_opts, &val, &arg, &idx)) ==
 	    0) {
 		switch (val) {
-		case OPT_PARALLEL:
-			config->parallel = atoi(arg);
+		case OPT_PARALLEL: {
+			char *end = NULL;
+			errno = 0;
+			unsigned long long count = strtoull(arg, &end, 10);
+			if (arg[0] == '-' || end == arg || *end != '\0' ||
+			    errno == ERANGE || count == 0 || count > INT_MAX) {
+				fprintf(stderr, "Invalid --parallel value: %s\n", arg);
+				return false;
+			}
+			config->parallel = (uint32_t) count;
 			break;
+		}
 		case OPT_DAEMON:
 			config->daemon = true;
 			break;
