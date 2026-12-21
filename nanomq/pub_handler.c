@@ -2207,39 +2207,27 @@ decode_pub_message(nano_work *work, uint8_t proto)
 
 	switch (pub_packet->fixed_header.packet_type) {
 	case PUBLISH:
-		// variable header
-		// topic length
-		pub_packet->var_header.publish.topic_name.body =
-		    (char *) copyn_utf8_str(msg_body, &pos, &len, (int) msg_len);
-		if (len >= 0) {
-			// topic could be NULL here (topic alias)
-			pub_packet->var_header.publish.topic_name.len = len;
-		} else {
-			log_warn("Invalid msg: Protocol error!");
+		if (pub_packet->fixed_header.qos == 3 ||
+		    (pub_packet->fixed_header.qos == 0 &&
+		        pub_packet->fixed_header.dup)) {
 			return PROTOCOL_ERROR;
 		}
-
-		if (pub_packet->var_header.publish.topic_name.body != NULL) {
-			if (strchr(
-			        pub_packet->var_header.publish.topic_name.body,
-			        '+') != NULL ||
-			    strchr(
-			        pub_packet->var_header.publish.topic_name.body,
-			        '#') != NULL) {
-
-				// protocol error
-				log_error(
-				    "protocol error in topic:[%s], len: [%d]",
-				    pub_packet->var_header.publish.topic_name
-				        .body,
-				    pub_packet->var_header.publish.topic_name
-				        .len);
-
-				return PROTOCOL_ERROR;
-			}
+		char *topic = (char *) copyn_utf8_str(
+		    msg_body, &pos, &len, (int) msg_len);
+		if (len < 0) {
+			return PROTOCOL_ERROR;
 		}
-
-		// TODO if topic_len = 0 && mqtt_version = 5.0, search topic alias from nano_db
+		if (len == 0 && proto != MQTT_PROTOCOL_VERSION_v5) {
+			return TOPIC_FILTER_INVALID;
+		}
+		if (topic != NULL &&
+		    (strchr(topic, '+') != NULL || strchr(topic, '#') != NULL)) {
+			nng_free(topic, len + 1);
+			return PROTOCOL_ERROR;
+		}
+		// A zero-length MQTT 5 topic may refer to a topic alias.
+		pub_packet->var_header.publish.topic_name.body = topic;
+		pub_packet->var_header.publish.topic_name.len = len;
 
 		log_debug("topic: [%.*s], len: [%d], qos: %d, "
 		          "clientid: [%s], username: [%s]",

@@ -1,3 +1,4 @@
+#undef NDEBUG
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
@@ -8,6 +9,38 @@
 #include "nng/supplemental/nanolib/conf.h"
 #include "nng/supplemental/nanolib/hash_table.h"
 #include "nng/protocol/mqtt/mqtt_parser.h" // conn_param_alloc/free
+
+static void
+test_pub_decode_flags_and_topic(void)
+{
+	// Topic and DUP checks apply to all sources at the broker decoder.
+	const struct {
+		uint8_t     packet[9];
+		reason_code expected;
+	} cases[] = {
+		{ { 0x32, 6, 0, 2, 't', 0xc2, 0, 1 }, PROTOCOL_ERROR },
+		{ { 0x32, 5, 0, 1, '+', 0, 1 }, PROTOCOL_ERROR },
+		{ { 0x34, 5, 0, 1, '#', 0, 1 }, PROTOCOL_ERROR },
+		{ { 0x30, 2, 0, 0 }, TOPIC_FILTER_INVALID },
+		{ { 0x38, 3, 0, 1, 't' }, PROTOCOL_ERROR }, // DUP with QoS 0
+		{ { 0x36, 5, 0, 1, 't', 0, 1 }, PROTOCOL_ERROR }, // Reserved QoS
+		{ { 0x3a, 7, 0, 3, 0xed, 0xa0, 0x80, 0, 1 }, PROTOCOL_ERROR }, // U+D800
+		{ { 0x3a, 7, 0, 3, 0xed, 0x9f, 0xbf, 0, 1 }, NNG_MQTT_SUCCESS }, // U+D7FF
+	};
+	for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+		const uint8_t *packet = cases[i].packet;
+		nano_work work = { 0 };
+		work.pub_packet = nng_zalloc(sizeof(*work.pub_packet));
+		assert(work.pub_packet != NULL);
+		assert(nng_msg_alloc(&work.msg, 0) == 0);
+		assert(nng_msg_header_append(work.msg, packet, 2) == 0);
+		assert(nng_msg_append(work.msg, packet + 2, packet[1]) == 0);
+		assert(decode_pub_message(&work, MQTT_PROTOCOL_VERSION_v311) ==
+		    cases[i].expected);
+		free_pub_packet(work.pub_packet);
+		nng_msg_free(work.msg);
+	}
+}
 
 static void
 test_pub_decode_lengths(void)
@@ -226,9 +259,12 @@ test_pub_v5_topic_alias_auth_enabled()
 	init_v5_pub_work(work, cfg, 0x65802, msg2);
 
 	reason_code rc = handle_pub(work, work->pipe_ct, work->proto_ver, false);
+#ifdef ACL_SUPP
 	assert(rc == NOT_AUTHORIZED);
-	// the ACL stage must have received the resolved topic, i.e. the raw
-	// empty topic must no longer be able to fail the ACL topic parsing
+#else
+	assert(rc == NNG_MQTT_SUCCESS);
+#endif
+	// Topic alias resolution precedes the optional ACL check.
 	assert(work->pub_packet->var_header.publish.topic_name.body != NULL);
 	assert(strcmp(work->pub_packet->var_header.publish.topic_name.body,
 	           "alias/reuse/test") == 0);
@@ -264,12 +300,9 @@ main()
 	work->msg        = msg;
 	work->pub_packet = pub_packet;
 
-	struct fixed_header *fix_hd = nng_alloc(sizeof(*fix_hd));
-	fix_hd->qos                  = 1;
-	fix_hd->packet_type          = PUBLISH;
+	uint8_t fix_hd[] = { 0x32, 13 }; // QoS 1 PUBLISH
 
 	// test data
-	uint32_t remaining_len      = 18;
 	uint32_t topic_len          = 7;
 	uint32_t data_len           = 4;
 	// topic: $MQTT
@@ -291,13 +324,13 @@ main()
 	nng_msg_append(msg, topic, topic_len);
 	nng_msg_append(msg, pkt_id, 2);
 	nng_msg_append(msg, data, data_len);
-	nng_msg_header_append(msg, fix_hd, sizeof(*fix_hd));
+	nng_msg_header_append(msg, fix_hd, sizeof(fix_hd));
 
 	// init tpcError_msg->body
 	nng_msg_append(tpcError_msg, topic_false, topic_len);
-	// nng_msg_append(tpcError_msg, pkt_id, 2);
+	nng_msg_append(tpcError_msg, pkt_id, 2);
 	nng_msg_append(tpcError_msg, data, data_len);
-	nng_msg_header_append(tpcError_msg, fix_hd, sizeof(*fix_hd));
+	nng_msg_header_append(tpcError_msg, fix_hd, sizeof(fix_hd));
 
 
 	/* test for decode_pub_message */
@@ -325,16 +358,10 @@ main()
 	rv_rc = decode_pub_message(work, MQTT_PROTOCOL_VERSION_v311);
 	assert(rv_rc == PROTOCOL_ERROR);
 
-	// test for truncated QoS1 publish: topic present, packet ID missing
-	// fix_hd->qos is already 1 (set above), so the decoder expects a
-	// 2-byte packet identifier after the topic. With only the topic in
-	// the body, decode_pub_message must return PROTOCOL_ERROR instead of
-	// reading past the end of the buffer (heap-buffer-overflow fix).
+	// A QoS 1 PUBLISH needs a two-byte packet identifier after the topic.
 	nng_msg_append(truncated_pub_msg, topic, topic_len);
-	nng_msg_header_append(truncated_pub_msg, fix_hd, sizeof(*fix_hd));
-	uint8_t *trunc_header = nng_msg_header(truncated_pub_msg);
-	// remaining length equals topic_len: no room for a packet identifier
-	*(trunc_header + 1)   = (uint8_t) topic_len;
+	fix_hd[1] = (uint8_t) topic_len;
+	nng_msg_header_append(truncated_pub_msg, fix_hd, sizeof(fix_hd));
 	work->msg             = truncated_pub_msg;
 	work->pub_packet      = truncated_pub_packet;
 	rv_rc = decode_pub_message(work, MQTT_PROTOCOL_VERSION_v311);
@@ -356,7 +383,8 @@ main()
 	// args to get the content of msg
 	uint32_t pos            = 0;
 	uint32_t dest_topic_len = 0;
-	uint8_t *dest_body      = nng_msg_body(msg);
+	uint8_t *dest_body      = nng_msg_body(dest_msg);
+	assert(nng_msg_len(dest_msg) == topic_len + 2 + data_len);
 	// check topic len
 	NNI_GET16(dest_body + pos, dest_topic_len);
 	assert(dest_topic_len == 5);
@@ -391,9 +419,8 @@ main()
 
 
 	nng_free(pipe_ct,sizeof(*pipe_ct));
-	nng_free(dest_data, left_len);
-	nng_free(dest_topic, dest_topic_len);
-	nng_free(fix_hd, sizeof(*fix_hd));
+	nng_free(dest_data, left_len + 1);
+	nng_free(dest_topic, dest_topic_len + 1);
 	nng_msg_free(dest_msg);
 	nng_msg_free(msg);
 	nng_msg_free(tpcError_msg);
@@ -401,6 +428,7 @@ main()
 	nng_free(work, sizeof(*work));
 
 	test_pub_decode_lengths();
+	test_pub_decode_flags_and_topic();
 	test_handler_pub();
 	test_pub_v5_topic_alias_all_auth_disabled();
 	test_pub_v5_topic_alias_auth_enabled();
