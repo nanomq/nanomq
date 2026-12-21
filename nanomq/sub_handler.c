@@ -36,8 +36,8 @@
 int
 decode_sub_msg(nano_work *work)
 {
-	size_t bpos = 0; // pos in msg_body
-	size_t ppos = 0; // pos in payload
+	uint32_t bpos = 0; // pos in msg_body
+	uint32_t ppos = 0; // pos in payload
 	uint8_t *payload_ptr = NULL;
 
 	topic_node *tn = NULL;
@@ -70,10 +70,8 @@ decode_sub_msg(nano_work *work)
 		if (remaining_len < 3) {
 			return PROTOCOL_ERROR;
 		}
-		sub_pkt->properties = decode_properties(work->msg,
-												(uint32_t *)&bpos,
-												&sub_pkt->prop_len,
-												true);
+		sub_pkt->properties = decode_properties(
+		    work->msg, &bpos, &sub_pkt->prop_len, true);
 		if (sub_pkt->prop_len == (uint32_t) -1) {
 			log_warn("Malformed Property");
 			return PROTOCOL_ERROR;
@@ -88,8 +86,8 @@ decode_sub_msg(nano_work *work)
 	    sub_pkt->packet_id);
 	// handle payload
 	payload_ptr = nng_msg_payload_ptr(work->msg);
-	if (payload_ptr == NULL) {
-		log_error("payload_ptr is NULL");
+	if (payload_ptr == NULL || bpos >= remaining_len) {
+		log_error("Missing SUBSCRIBE payload");
 		FREE_SUB_PROPERTIES(sub_pkt);
 		return PROTOCOL_ERROR;
 	}
@@ -101,25 +99,17 @@ decode_sub_msg(nano_work *work)
 		return NNG_ENOMEM;
 	}
 	sub_pkt->node = tn;
-	if (bpos > remaining_len) {
-		log_error("Malformed packet: Headers exceed total message length");
-		return PROTOCOL_ERROR;
-	}
 	size_t payload_len = remaining_len - bpos;
 	while (1) {
 		tn->next = NULL;
 		tn->topic.len = 0;
 		tn->reason_code = GRANTED_QOS_2; // default
 
-		if (ppos >= payload_len) {
-			break;
-		}
-
 		int limit = payload_len - ppos;
 
 		int temp_len   = 0;
 		tn->topic.body = (char *) copyn_utf8_str(
-		    payload_ptr, (uint32_t *) &ppos, &temp_len, limit);
+		    payload_ptr, &ppos, &temp_len, limit);
 
 		if (temp_len < 1 || tn->topic.body == NULL) {
 			log_error("NOT utf8-encoded string OR null string.");
