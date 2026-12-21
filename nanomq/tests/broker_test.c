@@ -1,5 +1,6 @@
 #include "include/broker.h"
 #include "tests_api.h"
+#include "core/reap.h"
 
 int
 main()
@@ -62,6 +63,8 @@ main()
 
 	broker_stop_for_test();
 	nng_thread_destroy(nmq);
+	// Listener destruction can finish on the reaper after nng_close.
+	nni_reap_drain();
 	assert(test_env_allows_port_bind(1883));
 
 	return 0;

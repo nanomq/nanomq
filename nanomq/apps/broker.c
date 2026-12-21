@@ -1033,6 +1033,54 @@ get_broker_db(void)
 	return db;
 }
 
+// All callbacks have stopped. In RECV, work->msg and work->cparam may
+// still point to the previous request. Only the AIO owns the new message.
+static void
+broker_release_test_worker(nano_work *work)
+{
+	nng_msg *pending = nng_aio_get_msg(work->aio);
+	nng_aio_set_msg(work->aio, NULL);
+	if (work->state == RECV && pending != NULL) {
+		if (work->proto == PROTO_MQTT_BROKER) {
+			conn_param *cp = nng_msg_get_conn_param(pending);
+			if (nng_msg_cmd_type(pending) == CMD_DISCONNECT_EV) {
+				conn_param_free(cp); // Retired session.
+			}
+			conn_param_free(cp); // Application's receive reference.
+		}
+#if defined(SUPP_ICEORYX)
+		if (work->proto == PROTO_ICEORYX_BRIDGE &&
+		    nng_msg_iceoryx_free(pending, work->iceoryx_suber) == 0) {
+			pending = NULL;
+		}
+#endif
+	} else if (work->state == WAIT || work->state == SEND ||
+	    work->state == END) {
+		if (work->state == END) {
+			conn_param_free(work->cparam); // Will still pending.
+		}
+		conn_param_free(work->cparam);
+		nng_msg_free(work->msg);
+		free_pub_packet(work->pub_packet);
+		cvector_free(work->pipe_ct->msg_infos);
+	} else if (work->state == CLOSE) {
+		// The error path already released the connection and packet.
+		nng_msg_free(work->msg);
+	}
+	nng_msg_free(pending);
+	nng_msg_free(work->nmsg);
+	nng_aio_free(work->aio);
+	nng_ctx_close(work->ctx);
+	if (nng_ctx_id(work->extra_ctx) > 0) {
+		nng_ctx_close(work->extra_ctx);
+	}
+	if (nng_socket_id(work->hook_sock) > 0) {
+		nng_close(work->hook_sock);
+	}
+	nng_free(work->pipe_ct, sizeof(*work->pipe_ct));
+	nng_free(work, sizeof(*work));
+}
+
 static void
 broker_release_workers(
     conf *nanomq_conf, struct work **works, uint64_t num_work, bool is_testing,
@@ -1046,9 +1094,16 @@ broker_release_workers(
 		// reaping. Keep the test process ownership model for bridge suites.
 		if (nanomq_conf->bridge.count == 0 &&
 		    nanomq_conf->aws_bridge.count == 0) {
-			nng_close(broker_sock);
+			// Stop all callbacks before closing the socket that owns config.
+			for (size_t i = 0; i < num_work; i++) {
+				nng_aio_stop(works[i]->aio);
+			}
+			for (size_t i = 0; i < num_work; i++) {
+				broker_release_test_worker(works[i]);
+			}
+			nng_free(works, num_work * sizeof(*works));
 			nng_close(inproc_sock);
-			nng_msleep(50);
+			nng_close(broker_sock);
 		}
 		return;
 	}
