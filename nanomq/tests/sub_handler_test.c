@@ -1,3 +1,4 @@
+#undef NDEBUG
 #include <assert.h>
 #include <stdio.h>
 
@@ -62,6 +63,10 @@ main()
 	// set packet_id: 0x05.
 	uint8_t packet_id[2] = { 0x00, 0x05 };
 	nng_msg_append(work->msg, packet_id, 2);
+	// A packet identifier alone must not create a subscription or a SUBACK.
+	rv = decode_sub_msg(work);
+	assert(rv == PROTOCOL_ERROR && work->sub_pkt->node == NULL);
+
 	nng_msg_append(msg, topic, 16);
 	remaining_len = 12;
 
