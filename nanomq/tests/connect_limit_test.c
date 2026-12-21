@@ -100,12 +100,8 @@ send_connect(nng_stream *stream, nng_aio *aio, uint8_t *packet,
 }
 
 static void
-expect_closed(nng_stream *stream, nng_aio *aio)
+finish_close(nng_stream *stream, nng_aio *aio)
 {
-	uint8_t reply[8];
-	nng_iov iov = { reply, sizeof(reply) };
-	assert(nng_aio_set_iov(aio, 1, &iov) == 0);
-	nng_stream_recv(stream, aio);
 	nng_aio_wait(aio);
 	int rv = nng_aio_result(aio);
 	// The mbedTLS backend maps peer close_notify to NNG_ECONNREFUSED.
@@ -119,6 +115,16 @@ expect_closed(nng_stream *stream, nng_aio *aio)
 }
 
 static void
+expect_closed(nng_stream *stream, nng_aio *aio)
+{
+	uint8_t reply[8];
+	nng_iov iov = { reply, sizeof(reply) };
+	assert(nng_aio_set_iov(aio, 1, &iov) == 0);
+	nng_stream_recv(stream, aio);
+	finish_close(stream, aio);
+}
+
+static void
 reject_connect(nng_stream_dialer *dialer, nng_aio *aio,
     uint8_t *packet, size_t len, bool split)
 {
@@ -127,18 +133,24 @@ reject_connect(nng_stream_dialer *dialer, nng_aio *aio,
 	expect_closed(stream, aio);
 }
 
-static void
-check_session(nng_socket sock, nng_stream_dialer *dialer, nng_aio *aio,
-    uint8_t version, size_t remaining, bool split, bool ws)
+static nng_stream *
+open_session(nng_socket sock, nng_stream_dialer *dialer, nng_aio *aio,
+    uint8_t version, size_t remaining, bool split)
 {
 	nng_stream *stream = open_stream(dialer, aio);
 	uint8_t packet[66] = {
 		0x10, (uint8_t) remaining, 0, 4, 'M', 'Q', 'T', 'T',
 		version, 2, 0, 60
 	};
-	assert(remaining >= (version == 5 ? 14 : 13) && remaining <= 64);
+	assert(remaining >= (version == 5 ? 13 : 12) && remaining <= 64);
 	size_t pos = 12;
-	if (version == 5) {
+	if (version == 3) {
+		assert(remaining >= 15);
+		memmove(packet + 10, packet + 8, 4);
+		packet[3] = 6;
+		memcpy(packet + 4, "MQIsdp", 6);
+		pos += 2;
+	} else if (version == 5) {
 		packet[pos++] = 0; // CONNECT Property Length.
 	}
 	size_t id_len = remaining - pos;
@@ -169,6 +181,28 @@ check_session(nng_socket sock, nng_stream_dialer *dialer, nng_aio *aio,
 	assert(reply[0] == 0x20 && reply[1] >= 2 && reply[1] < sizeof(reply) - 2);
 	wire_io(stream, aio, reply + 2, reply[1], false);
 	assert(reply[3] == 0);
+	return stream;
+}
+
+static void
+expect_offline(nng_socket sock)
+{
+	nng_msg *msg;
+	assert(nng_recvmsg(sock, &msg, 0) == 0);
+	assert(nng_msg_cmd_type(msg) == CMD_DISCONNECT_EV);
+	// Release the session reference and the notification clone, as broker.c does.
+	conn_param *cparam = nng_msg_get_conn_param(msg);
+	conn_param_free(cparam);
+	conn_param_free(cparam);
+	nng_msg_free(msg);
+}
+
+static void
+check_session(nng_socket sock, nng_stream_dialer *dialer, nng_aio *aio,
+    uint8_t version, size_t remaining, bool split, bool ws)
+{
+	nng_stream *stream = open_session(sock, dialer, aio, version, remaining, split);
+	nng_msg *msg;
 
 	// A normal PUBLISH exactly at the cap also exercises the established
 	// receive path. Use a one-byte topic and fill the remainder with payload.
@@ -210,16 +244,76 @@ check_session(nng_socket sock, nng_stream_dialer *dialer, nng_aio *aio,
 	} else {
 		wire_io(stream, aio, over_publish, sizeof(over_publish), true);
 	}
-	assert(nng_recvmsg(sock, &msg, 0) == 0);
-	assert(nng_msg_cmd_type(msg) == CMD_DISCONNECT_EV);
+	expect_offline(sock);
 	// The protocol may send a v5 DISCONNECT before closing the connection.
 	nng_stream_close(stream);
 	nng_stream_free(stream);
-	// Release the session reference and the notification clone, as broker.c does.
-	cparam = nng_msg_get_conn_param(msg);
-	conn_param_free(cparam);
-	conn_param_free(cparam);
-	nng_msg_free(msg);
+}
+
+// Queue reads before sending, so a WebSocket close frame cannot arrive
+// between reading the refusal and waiting for the connection to close.
+static void
+send_rejected(nng_stream *stream, nng_aio *send, uint8_t *packet, uint8_t code)
+{
+	const uint8_t expected[] = { 0x20, 2, 0, code };
+	size_t        len = code == 0 ? 0 : sizeof(expected);
+	uint8_t       bytes[sizeof(expected) + 1];
+	nng_aio      *reads[sizeof(bytes)];
+
+	// One byte per read handles short CONNACK writes on TCP and TLS.
+	for (size_t i = 0; i <= len; i++) {
+		nng_iov iov = { &bytes[i], 1 };
+		assert(nng_aio_alloc(&reads[i], NULL, NULL) == 0);
+		nng_aio_set_timeout(reads[i], 3000);
+		assert(nng_aio_set_iov(reads[i], 1, &iov) == 0);
+		nng_stream_recv(stream, reads[i]);
+	}
+	// Split the refusal cases across reads, including WS frame boundaries.
+	send_connect(stream, send, packet, 2 + packet[1], code != 0);
+	for (size_t i = 0; i < len; i++) {
+		nng_aio_wait(reads[i]);
+		assert(nng_aio_result(reads[i]) == 0);
+		assert(nng_aio_count(reads[i]) == 1);
+		assert(bytes[i] == expected[i]);
+		nng_aio_free(reads[i]);
+	}
+	finish_close(stream, reads[len]);
+	nng_aio_free(reads[len]);
+}
+
+static void
+check_packet_validation(nng_socket sock, nng_stream_dialer *dialer, nng_aio *aio)
+{
+	uint8_t connect[] = {
+		0x10, 12, 0, 4, 'M', 'Q', 'T', 'T', 0x0c, 2, 0, 60, 0, 0
+	};
+	// The bridge bit is special, but level 0x0c must not alias level 4.
+	send_rejected(open_stream(dialer, aio), aio, connect, 1);
+	connect[8] = 0;
+	send_rejected(open_stream(dialer, aio), aio, connect, 1);
+	// An unknown protocol name does not qualify for a version refusal.
+	connect[4] = 'X';
+	send_rejected(open_stream(dialer, aio), aio, connect, 0);
+	connect[4] = 'M';
+	connect[8] = 4;
+	connect[9] = 0; // Persistent session without an ID.
+	send_rejected(open_stream(dialer, aio), aio, connect, 2);
+	uint8_t missing_username[] = { 0x10, 13, 0, 4, 'M', 'Q', 'T', 'T',
+		4, 0x82, 0, 60, 0, 1, 'x' };
+	send_rejected(open_stream(dialer, aio), aio, missing_username, 0);
+
+	// Subscription errors must be rejected before application delivery.
+	uint8_t packets[][8] = {
+		{ 0x80, 6, 0, 1, 0, 1, 't', 0 }, // Bad SUBSCRIBE flags
+		{ 0xa0, 5, 0, 1, 0, 1, 't' }, // Bad UNSUBSCRIBE flags
+		{ 0x82, 2, 0, 1 }, // No topic filters
+		{ 0x82, 5, 0, 1, 0, 0, 0 }, // Empty topic filter
+	};
+	for (size_t i = 0; i < sizeof(packets) / sizeof(packets[0]); i++) {
+		nng_stream *stream = open_session(sock, dialer, aio, 4, 12, false);
+		send_rejected(stream, aio, packets[i], 0);
+		expect_offline(sock);
+	}
 }
 
 #ifdef CONNECT_FAULT_INJECTION
@@ -327,6 +421,8 @@ check_transport(bool tls, bool ws)
 	assert(nng_aio_alloc(&aio, NULL, NULL) == 0);
 	// A rejected prefix must close before the transport's 15-second timeout.
 	nng_aio_set_timeout(aio, 3000);
+	check_packet_validation(sock, dialer, aio);
+	check_session(sock, dialer, aio, 3, 15, true, ws);
 	uint8_t over_one[] = { 0x10, 63, 0, 4, 'M' }; // 65 total bytes.
 	uint8_t over_two[] = { 0x10, 0x80, 1, 0, 4 }; // Remaining Length 128.
 	for (uint8_t version = 4; version <= 5; version++) {
