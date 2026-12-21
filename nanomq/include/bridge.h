@@ -21,6 +21,7 @@ typedef struct {
 	nng_mtx          *exec_mtx;
 	nng_cv           *exec_cv;
 	nng_duration     cancel_timeout;
+	size_t           pending_sends; // Worker completions outstanding under config->mtx
 	nng_atomic_bool *quic_subscribed;
 	nng_atomic_bool *reloading;
 } bridge_param;
