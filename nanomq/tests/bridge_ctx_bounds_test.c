@@ -39,9 +39,10 @@ main(void)
 
 	// An empty payload is valid for both MQTT versions, including retain clears.
 	for (int v = 4; v <= 5; v++) {
-		nng_msg *msg = bridge_publish_msg("test/x", NULL, 0, false,
+		nng_msg *msg = bridge_publish_msg("test/x", NULL, 0, true,
 		    0, true, NULL);
 		assert(msg != NULL);
+		assert(!nng_mqtt_msg_get_publish_dup(msg));
 		assert(nng_mqtt_msg_get_publish_retain(msg));
 		assert((v == 5 ? nng_mqttv5_msg_encode(msg) :
 		                 nng_mqtt_msg_encode(msg)) == 0);
