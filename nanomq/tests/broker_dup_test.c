@@ -1,8 +1,26 @@
 // Check the actual MQTT wire headers, including broker retransmissions.
+#undef NDEBUG
 #include "include/broker.h"
 #include "tests_api.h"
 #include "core/reap.h"
+#include <nng/protocol/mqtt/mqtt_parser.h>
 #include <nng/supplemental/nanolib/file.h>
+#include <nng/supplemental/nanolib/hash_table.h>
+
+#ifdef SESSION_FAULT_INJECTION
+#include <stdatomic.h>
+static atomic_bool fail_session_copy;
+int __real_nni_mqtt_subinfo_copy(nni_list *, const nni_list *);
+
+int
+__wrap_nni_mqtt_subinfo_copy(nni_list *dest, const nni_list *src)
+{
+	if (atomic_exchange(&fail_session_copy, false)) {
+		return NNG_ENOMEM;
+	}
+	return __real_nni_mqtt_subinfo_copy(dest, src);
+}
+#endif
 
 typedef struct {
 	nng_stream        *stream;
@@ -63,14 +81,8 @@ expect_ack(wire_client *client, uint8_t expected, uint16_t pid)
 }
 
 static void
-wire_open_quota(wire_client *client, const char *url, uint8_t version, char id,
-    uint16_t receive_max)
+wire_dial(wire_client *client, const char *url)
 {
-	uint8_t header, body[128];
-	uint8_t connect[17] = {
-		0, 4, 'M', 'Q', 'T', 'T', version, 2, 0, 60,
-		0, 0, 1, (uint8_t) id
-	};
 	assert(nng_aio_alloc(&client->aio, NULL, NULL) == 0);
 	nng_aio_set_timeout(client->aio, 5000);
 	assert(nng_stream_dialer_alloc(&client->dialer, url) == 0);
@@ -88,6 +100,18 @@ wire_open_quota(wire_client *client, const char *url, uint8_t version, char id,
 	nng_aio_wait(client->aio);
 	assert(nng_aio_result(client->aio) == 0);
 	client->stream = nng_aio_get_output(client->aio, 0);
+}
+
+static void
+wire_open_quota(wire_client *client, const char *url, uint8_t version, char id,
+    uint16_t receive_max)
+{
+	uint8_t header, body[128];
+	uint8_t connect[17] = {
+		0, 4, 'M', 'Q', 'T', 'T', version, 2, 0, 60,
+		0, 0, 1, (uint8_t) id
+	};
+	wire_dial(client, url);
 	size_t connect_len = version == 5 ? 14 : 13;
 	if (version == 4) {
 		memmove(connect + 10, connect + 11, 3);
@@ -317,6 +341,159 @@ repeat_ack_with_ping(wire_client *client, uint8_t qos, uint16_t pid)
 }
 
 static char next_test_client_id = '!';
+
+static void
+expect_closed(wire_client *client)
+{
+	uint8_t byte;
+	nng_iov iov = { &byte, 1 };
+	assert(nng_aio_set_iov(client->aio, 1, &iov) == 0);
+	nng_stream_recv(client->stream, client->aio);
+	nng_aio_wait(client->aio);
+	int rv = nng_aio_result(client->aio);
+	assert(rv == NNG_ECLOSED || rv == NNG_ECONNSHUT ||
+	    rv == NNG_ECONNRESET || rv == NNG_ECONNREFUSED);
+	wire_close(client);
+}
+
+// Leave a QoS 1 publication pending, then put its ACK after an invalid
+// subscription in the same frame. Only a later valid ACK may retire it.
+static void
+test_session_recovery(const char *url)
+{
+	wire_client pub, sub;
+	uint8_t header, body[128];
+	uint8_t connect[] = {
+		0, 4, 'M', 'Q', 'T', 'T', 4, 0, 0, 60, 0, 1, 'r'
+	};
+	wire_open(&pub, url, 4, 'p');
+	wire_dial(&sub, url);
+	wire_send(&sub, 0x10, connect, sizeof(connect));
+	assert(wire_recv(&sub, &header, body) == 2 && header == 0x20);
+	assert(body[0] == 0 && body[1] == 0);
+
+	// An unrelated ACK following a valid filter must not stall the PING.
+	uint8_t batch[] = { 0x82, 8, 0, 1, 0, 3, 'd', 'u', 'p', 1,
+		0x40, 2, 0, 9, 0xc0, 0 };
+	wire_io(&sub, batch, sizeof(batch), true);
+	// The protocol can answer PING while a worker prepares the SUBACK.
+	// Require exactly one of each response, including the original PID.
+	bool got_suback = false, got_ping = false;
+	for (int i = 0; i < 2; i++) {
+		size_t len = wire_recv(&sub, &header, body);
+		if (header == 0x90) {
+			assert(len == 3 && body[0] == 0 && body[1] == 1 && body[2] == 1);
+			got_suback = true;
+		} else {
+			assert(header == 0xd0 && len == 0);
+			got_ping = true;
+		}
+	}
+	assert(got_suback && got_ping);
+	publish(&pub, 4, 1, false);
+	uint16_t pid = expect_publish(&sub, 4, 1, false);
+	uint8_t rejected[] = { 0x82, 2, 0, 2, 0x40, 2, pid >> 8, pid & 0xff };
+	wire_io(&sub, rejected, sizeof(rejected), true);
+	expect_closed(&sub);
+#ifdef SESSION_FAULT_INJECTION
+	// A failed copy must refuse the new pipe and retain the old session.
+	nng_pipe    cached = { .id = nanomq_siphash_32("r", 1, NULL) };
+	conn_param *before = nng_pipe_cparam(cached);
+	assert(before != NULL && nng_pipe_status(cached));
+	atomic_store(&fail_session_copy, true);
+	wire_dial(&sub, url);
+	wire_send(&sub, 0x10, connect, sizeof(connect));
+	expect_closed(&sub);
+	assert(!atomic_load(&fail_session_copy));
+	// REST and ACL lookups must still see the same offline session.
+	conn_param *after = nng_pipe_cparam(cached);
+	assert(after == before && nng_pipe_status(cached));
+	conn_param_free(after);
+	conn_param_free(before);
+#endif
+	wire_dial(&sub, url);
+	wire_send(&sub, 0x10, connect, sizeof(connect));
+	assert(wire_recv(&sub, &header, body) == 2 && header == 0x20);
+	assert(body[0] == 1 && body[1] == 0);
+	assert(expect_publish(&sub, 4, 1, true) == pid);
+	ack_publish(&sub, 1, pid);
+	expect_ping(&sub);
+	publish(&pub, 4, 1, false);
+	ack_publish(&sub, 1, expect_publish(&sub, 4, 1, false));
+	expect_ping(&sub);
+	wire_close(&sub);
+	wire_close(&pub);
+	// A clean connection drops the persistent test session.
+	wire_open(&sub, url, 4, 'r');
+	wire_close(&sub);
+	printf("PASS session recovery %s\n", url);
+}
+
+// A QoS reply can precede a topic rejection. Earlier valid publications
+// must still be delivered before a bad packet closes the connection.
+static void
+test_packet_rejection(const char *url)
+{
+	static const uint8_t invalid[][9] = {
+		{ 0x32, 7, 0, 3, 0xed, 0xa0, 0x80, 0, 1 },
+		{ 0x34, 6, 0, 2, 't', 0xc2, 0, 1 },
+		{ 0x38, 3, 0, 1, 't' }, // QoS 0 with DUP
+		{ 0x80, 6, 0, 1, 0, 1, 't', 0 }, // Invalid SUBSCRIBE flags
+		{ 0x82, 2, 0, 1 }, // No filters
+	};
+	wire_client sub;
+	wire_open(&sub, url, 4, 's');
+	subscribe(&sub, 4, 0);
+	for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+		wire_client pub;
+		wire_open(&pub, url, 4, 'x' + i);
+		// In one WS frame, the first PUBLISH is returned directly and
+		// the second must drain from recvlmq before the receive error.
+		uint8_t batch[32] = {
+			0x30, 6, 0, 3, 'd', 'u', 'p', 'A',
+			0x30, 6, 0, 3, 'd', 'u', 'p', 'B',
+		};
+		size_t len = 16;
+		memcpy(batch + len, invalid[i], invalid[i][1] + 2);
+		len += invalid[i][1] + 2;
+		if ((invalid[i][0] & 0xf0) == CMD_SUBSCRIBE) {
+			// A transport-level rejection must discard the suffix.
+			memcpy(batch + len, batch, 8);
+			batch[len + 7] = 'D';
+			len += 8;
+		}
+		// Queue reads before sending so a WS close cannot arrive between
+		// reading a reply and requesting the next read. At most one QoS
+		// reply and one DISCONNECT (four bytes each) can precede it.
+		uint8_t  bytes[9];
+		nng_aio *reads[9];
+		for (size_t j = 0; j < sizeof(bytes); j++) {
+			nng_iov iov = { &bytes[j], 1 };
+			assert(nng_aio_alloc(&reads[j], NULL, NULL) == 0);
+			nng_aio_set_timeout(reads[j], 3000);
+			assert(nng_aio_set_iov(reads[j], 1, &iov) == 0);
+			nng_stream_recv(pub.stream, reads[j]);
+		}
+		wire_io(&pub, batch, len, true);
+		for (char expected = 'A'; expected <= 'B'; expected++) {
+			uint8_t header, body[128];
+			assert(wire_recv(&sub, &header, body) == 6);
+			assert(header == 0x30 && memcmp(body, "\0\3dup", 5) == 0);
+			assert(body[5] == expected);
+		}
+		nng_aio_wait(reads[8]);
+		int rv = nng_aio_result(reads[8]);
+		assert(rv == NNG_ECLOSED || rv == NNG_ECONNSHUT ||
+		    rv == NNG_ECONNRESET || rv == NNG_ECONNREFUSED);
+		for (size_t j = 0; j < sizeof(bytes); j++) {
+			nng_aio_free(reads[j]);
+		}
+		wire_close(&pub);
+		expect_ping(&sub);
+	}
+	wire_close(&sub);
+	printf("PASS packet rejection and ordered delivery %s\n", url);
+}
 
 static void
 test_ack_filter(const char *url, uint8_t version)
@@ -599,6 +776,10 @@ main(void)
 		}
 	}
 	for (size_t i = 0; i < transports; i++) {
+		test_packet_rejection(urls[i]);
+		test_session_recovery(urls[i]);
+	}
+	for (size_t i = 0; i < transports; i++) {
 		for (uint8_t version = 4; version <= 5; version++) {
 			test_ack_filter(urls[i], version);
 			if (strncmp(urls[i], "ws", 2) == 0) {
@@ -610,8 +791,13 @@ main(void)
 		test_quota_boundary(urls[i]);
 	}
 	wire_client pending[4];
+	conn_param *observed[4];
 	for (size_t i = 0; i < transports; i++) {
-		wire_open(&pending[i], urls[i], 5, next_test_client_id++);
+		char id = next_test_client_id++;
+		wire_open(&pending[i], urls[i], 5, id);
+		nng_pipe pipe = { .id = nanomq_siphash_32(&id, 1, NULL) };
+		observed[i] = nng_pipe_cparam(pipe);
+		assert(observed[i] != NULL);
 		repeat_ack(&pending[i], 1, 65535);
 		expect_ping(&pending[i]);
 	}
@@ -622,6 +808,10 @@ main(void)
 	}
 	// Wait for pipe stop/fini, including cancellation of its receive AIO.
 	nni_reap_drain();
+	for (size_t i = 0; i < transports; i++) {
+		assert(conn_param_ref(observed[i]) == 1);
+		conn_param_free(observed[i]);
+	}
 	printf("PASS broker shutdown with a pending receive\n");
 	return 0;
 }
