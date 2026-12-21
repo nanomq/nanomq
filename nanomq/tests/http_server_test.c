@@ -458,7 +458,7 @@ test_get_bridge()
 }
 
 static bool
-test_put_bridges()
+test_put_bridges_password(const char *password_field)
 {
 	char cmd[2048];
 	snprintf(cmd, sizeof(cmd),
@@ -473,15 +473,42 @@ test_put_bridges()
 	    "\"clientid\": \"hello3\","
 	    "\"clean_start\": true,"
 	    "\"username\": \"emqx\","
-	    "\"password\": \"emqx123\","
+	    "%s"
 	    "\"keepalive\": 60,"
 	    "\"forwards\": [{\"remote_topic\":\"topic1/#\",\"local_topic\":\"topic1_lo/#\"}],"
 	    "\"subscription\": [{\"remote_topic\":\"topic1/#\",\"local_topic\":\"topic1_lo/#\",\"qos\": 1}]}}'",
-	    test_env_test_port_text());
+	    test_env_test_port_text(), password_field);
 	FILE *fd = popen(cmd, "r");
     bool  rv = check_http_return(fd, STATUS_CODE_OK, SUCCEED);
     SAFE_POPEN_CLOSE(fd);
     return rv;
+}
+
+static bool
+test_put_bridges()
+{
+	return test_put_bridges_password("\"password\":\"emqx123\",");
+}
+
+static bool
+test_bridge_secret_updates(conf *config)
+{
+	conf_bridge_node *node = config->bridge.nodes[0];
+	const char *fields[] = { "\"password\":null,", "",
+		"\"password\":\"rotated-test-token\"," };
+	for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); i++) {
+		if (!test_put_bridges_password(fields[i])) {
+			return false;
+		}
+		nng_mtx_lock(node->mtx);
+		bool same = node->password != NULL && strcmp(node->password,
+		    i == 2 ? "rotated-test-token" : "emqx123") == 0;
+		nng_mtx_unlock(node->mtx);
+		if (!same) {
+			return false;
+		}
+	}
+	return true;
 }
 
 static bool
@@ -1179,6 +1206,7 @@ main()
     assert(test_get_bridges());
     assert(test_get_bridge());
     assert(test_put_bridges());
+	assert(test_bridge_secret_updates(conf));
     // Reconfiguration reconnects the bridge before it can process SUB/UNSUB.
     nng_msleep(1000);
     // The reloaded node must survive the connect-status flag swap and

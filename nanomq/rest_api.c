@@ -4510,8 +4510,12 @@ put_mqtt_bridge(http_msg *msg, const char *name)
 			break;
 		}
 #endif
-		nng_atomic_set_bool(reload_arg->reloading, true);
 		nng_mtx_lock(node->mtx);
+		if ((rv = preserve_bridge_secrets(node_obj, node)) != 0) {
+			nng_mtx_unlock(node->mtx);
+			break;
+		}
+		nng_atomic_set_bool(reload_arg->reloading, true);
 		node->enable = false;
 		if (node->dialer != NULL) {
 			nng_dialer *old_dialer = node->dialer;
@@ -4561,7 +4565,7 @@ put_mqtt_bridge(http_msg *msg, const char *name)
 		nng_strfree(node->name);
 		node->name = node_name;
 		node->parallel = parallel;
-		log_info("Bridge Reload with %.*s", msg->data_len, msg->data);
+		log_info("Bridge Reload: %s", name);
 		bridge->nodes[i] = node;
 		nng_socket       retired_sock;
 		nng_mqtt_client *retired_client;
@@ -4611,6 +4615,14 @@ put_mqtt_bridge(http_msg *msg, const char *name)
 		cJSON_Delete(res_obj);
 		cJSON_Delete(req);
 		return res;
+	} else if (rv == NNG_EINVAL) {
+		cJSON_Delete(req);
+		return error_response(msg, NNG_HTTP_STATUS_BAD_REQUEST,
+		    REQ_PARAMS_JSON_FORMAT_ILLEGAL);
+	} else if (rv == NNG_ENOMEM) {
+		cJSON_Delete(req);
+		return error_response(msg,
+		    NNG_HTTP_STATUS_INTERNAL_SERVER_ERROR, UNKNOWN_MISTAKE);
 	} else if (rv != 0) {
 		cJSON_Delete(req);
 		return error_response(
