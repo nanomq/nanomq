@@ -392,7 +392,7 @@ bridge_publish_msg(const char *topic, uint8_t *payload, uint32_t len, bool dup,
 		return NULL;
 	}
 	nng_mqtt_msg_set_packet_type(pubmsg, NNG_MQTT_PUBLISH);
-	nng_mqtt_msg_set_publish_dup(pubmsg, dup);
+	nng_mqtt_msg_set_publish_dup(pubmsg, qos != 0 && dup);
 	nng_mqtt_msg_set_publish_qos(pubmsg, qos);
 	nng_mqtt_msg_set_publish_retain(pubmsg, retain);
 	if (props) {
@@ -2194,13 +2194,13 @@ bridge_pub_handler(nano_work *work)
 			                 ? work->pub_packet->fixed_header.qos
 			                 : topic_map->qos;
 
-			// Create message (node_props ownership is taken here!)
+			// The first send on the bridge link always has DUP=0.
+			// bridge_publish_msg takes ownership of node_props.
 			nng_msg *bridge_msg = bridge_publish_msg(
 			    topic,
 			    work->pub_packet->payload.data,
 			    work->pub_packet->payload.len,
-			    work->pub_packet->fixed_header.dup,
-			    qos, retain, node_props);
+			    false, qos, retain, node_props);
 
 			nng_strfree(mapped);
 			if (bridge_msg == NULL) continue;

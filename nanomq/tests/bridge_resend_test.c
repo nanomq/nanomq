@@ -102,6 +102,8 @@ check_worker_return(conf_bridge_node *node)
 	topics *forwards[] = { &map };
 	cfg.bridge.nodes = &node;
 	cfg.bridge.count = 1;
+	packet.fixed_header.qos = 1;
+	packet.fixed_header.dup = true;
 	packet.var_header.publish.topic_name.body = "test/x";
 	packet.var_header.publish.topic_name.len = 6;
 	node->enable = true;
@@ -113,8 +115,12 @@ check_worker_return(conf_bridge_node *node)
 	CHECK(nng_aio_begin(node->bridge_aio[0]));
 	bridge_pub_handler(&work);
 	CHECK(pending == node->resend_aio && nng_lmq_empty(node->ctx_msgs));
+	// A queued first send must clear the publisher's DUP bit.
+	nng_msg *msg = nng_aio_get_msg(pending);
+	CHECK(msg != NULL && nng_msg_header_len(msg) >= 2);
+	CHECK(*(uint8_t *) nng_msg_header(msg) == 0x32);
 	nng_aio_finish_sync(node->bridge_aio[0], 0);
-	complete_send(nng_aio_get_msg(pending), 0);
+	complete_send(msg, 0);
 	CHECK(pending == NULL && !node->busy);
 	node->forwards_count = 0;
 	node->forwards_list = NULL;
