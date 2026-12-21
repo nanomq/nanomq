@@ -549,6 +549,21 @@ main(void)
 	nni_pipe_rele(cached.pipe);
 	nni_reap_drain();
 	CHECK(cached.finalized);
+
+	// Fanout can hand multiple messages to the same AIO before the worker
+	// posts its next receive. Only that receive has a pending completion.
+	for (int i = 0; i < 3; i++) {
+		nng_msg *out;
+		CHECK(nng_msg_alloc(&out, 0) == 0);
+		nng_msg_set_cmd_type(out, CMD_PUBLISH);
+		nng_aio_set_msg(ba, out);
+		nng_ctx_send(b, ba); // No destination pipe, consumes the message.
+		CHECK(nng_aio_get_msg(ba) == NULL);
+	}
+	nng_ctx_recv(b, ba);
+	nng_aio_cancel(ba);
+	CHECK(!nng_aio_busy(ba));
+	CHECK(nng_aio_result(ba) == NNG_ECANCELED);
 	CHECK(nng_ctx_close(b) == 0);
 	CHECK(nng_ctx_close(a) == 0);
 	dispose_pipe(sock, &second);
@@ -556,9 +571,20 @@ main(void)
 	nng_aio_free(ba);
 	nni_cv_fini(&delayed.cv);
 	nni_mtx_fini(&delayed.lock);
+
+	// Leave an offline notification queued until socket shutdown. Only
+	// the test's reference may survive after the queue is discarded.
+	order_test_pipe orphan;
+	create_pipe(core, sock, &orphan, "order-orphan");
+	conn_param_clone(orphan.cp);
+	nni_pipe_close(orphan.pipe);
+	nni_pipe_rele(orphan.pipe);
+	nni_reap_drain();
 	nni_sock_rele(core);
 	CHECK(nng_close(sock) == 0);
 	nni_reap_drain();
+	CHECK(orphan.finalized && conn_param_ref(orphan.cp) == 1);
+	conn_param_free(orphan.cp);
 	dbhash_destroy_pipe_table();
 	nng_fini();
 	puts("PASS inline/backlog ordering, bounded reentry, cancel and close");

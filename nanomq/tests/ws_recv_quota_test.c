@@ -162,6 +162,14 @@ check_transport(bool ws)
 
 	nng_stream_close(stream);
 	nng_stream_free(stream);
+	// Drain the disconnect notification before closing the broker socket.
+	nng_msg *offline;
+	assert(nng_recvmsg(sock, &offline, 0) == 0);
+	assert(nng_msg_cmd_type(offline) == CMD_DISCONNECT_EV);
+	conn_param *cp = nng_msg_get_conn_param(offline);
+	conn_param_free(cp); // session
+	conn_param_free(cp); // notification
+	nng_msg_free(offline);
 	nng_aio_free(aio);
 	nng_stream_dialer_free(dialer);
 	assert(nng_close(sock) == 0); // The socket owns cfg.
