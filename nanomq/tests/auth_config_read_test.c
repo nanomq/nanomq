@@ -25,9 +25,10 @@ check_pair(cJSON *array, size_t index, const char *user, const char *pass)
 	assert(cJSON_IsObject(entry));
 	cJSON *login = cJSON_GetObjectItem(entry, "login");
 	cJSON *password = cJSON_GetObjectItem(entry, "password");
-	assert(cJSON_IsString(login) && cJSON_IsString(password));
+	// The response redacts the password.
+	(void) pass;
+	assert(cJSON_IsString(login) && cJSON_IsNull(password));
 	assert(strcmp(login->valuestring, user) == 0);
-	assert(strcmp(password->valuestring, pass) == 0);
 }
 
 static void

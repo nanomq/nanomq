@@ -83,6 +83,7 @@ if(NANOMQ_TESTS)
     set_tests_properties(nanomq.broker_order_contract_test PROPERTIES
         RUN_SERIAL TRUE TIMEOUT 30)
 endif()
+nanomq_test(admin_api_test)
 nanomq_test(bridge_test)
 nanomq_test(bridge_ctx_bounds_test)
 if(UNIX)
