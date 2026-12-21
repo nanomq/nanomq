@@ -123,7 +123,8 @@ main()
 	// Some distros ship a broken mqttx_cli wrapper (e.g. a shell script with
 	// a syntax error); verify the CLI actually runs before using it.
 	char probe_cmd[256];
-	snprintf(probe_cmd, sizeof(probe_cmd), "%s version", mqttx_cmd);
+	snprintf(probe_cmd, sizeof(probe_cmd),
+	    "%s --version 2>/dev/null || %s version", mqttx_cmd, mqttx_cmd);
 	FILE *probe_fd = popen(probe_cmd, "r");
 	char probe_buf[128] = {0};
 	bool mqttx_ok = probe_fd != NULL;
@@ -154,8 +155,17 @@ main()
 	char bufpub[buf_size];
 	int  infp, outfp;
 
-	nmq_conf = get_test_conf(ALL_FEATURE_CONF);
+	// The all-feature fixture assigns the dynamic test port to plain TCP.
+	// Listen for the MQTTX WebSocket handshake on that port instead.
+	char ws_url[80];
+	snprintf(ws_url, sizeof(ws_url), "nmq-ws://127.0.0.1:%s/mqtt",
+	    test_port_text);
+	nmq_conf = get_dflt_conf();
 	assert(nmq_conf != NULL);
+	nmq_conf->enable = false;
+	nmq_conf->websocket.enable = true;
+	nmq_conf->websocket.url = nng_strdup(ws_url);
+	assert(nmq_conf->websocket.url != NULL);
 
 	// create nmq thread
 	assert(nng_thread_create(&nmq, (void *) broker_start_with_conf,
