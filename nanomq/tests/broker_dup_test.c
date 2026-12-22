@@ -7,21 +7,6 @@
 #include <nng/supplemental/nanolib/file.h>
 #include <nng/supplemental/nanolib/hash_table.h>
 
-#ifdef SESSION_FAULT_INJECTION
-#include <stdatomic.h>
-static atomic_bool fail_session_copy;
-int __real_nni_mqtt_subinfo_copy(nni_list *, const nni_list *);
-
-int
-__wrap_nni_mqtt_subinfo_copy(nni_list *dest, const nni_list *src)
-{
-	if (atomic_exchange(&fail_session_copy, false)) {
-		return NNG_ENOMEM;
-	}
-	return __real_nni_mqtt_subinfo_copy(dest, src);
-}
-#endif
-
 typedef struct {
 	nng_stream        *stream;
 	nng_stream_dialer *dialer;
@@ -359,7 +344,7 @@ expect_closed(wire_client *client)
 // Leave a QoS 1 publication pending, then put its ACK after an invalid
 // subscription in the same frame. Only a later valid ACK may retire it.
 static void
-test_session_recovery(const char *url)
+test_session_recovery(const char *url, const char *resume_url)
 {
 	wire_client pub, sub;
 	uint8_t header, body[128];
@@ -395,38 +380,34 @@ test_session_recovery(const char *url)
 	uint8_t rejected[] = { 0x82, 2, 0, 2, 0x40, 2, pid >> 8, pid & 0xff };
 	wire_io(&sub, rejected, sizeof(rejected), true);
 	expect_closed(&sub);
-#ifdef SESSION_FAULT_INJECTION
-	// A failed copy must refuse the new pipe and retain the old session.
-	nng_pipe    cached = { .id = nanomq_siphash_32("r", 1, NULL) };
+	// Both lookups use the same pipe ID, even across a transport change.
+	nng_pipe cached = { .id = nanomq_siphash_32("r", 1, NULL) };
 	conn_param *before = nng_pipe_cparam(cached);
 	assert(before != NULL && nng_pipe_status(cached));
-	atomic_store(&fail_session_copy, true);
-	wire_dial(&sub, url);
-	wire_send(&sub, 0x10, connect, sizeof(connect));
-	expect_closed(&sub);
-	assert(!atomic_load(&fail_session_copy));
-	// REST and ACL lookups must still see the same offline session.
-	conn_param *after = nng_pipe_cparam(cached);
-	assert(after == before && nng_pipe_status(cached));
-	conn_param_free(after);
-	conn_param_free(before);
-#endif
-	wire_dial(&sub, url);
+	wire_dial(&sub, resume_url);
 	wire_send(&sub, 0x10, connect, sizeof(connect));
 	assert(wire_recv(&sub, &header, body) == 2 && header == 0x20);
 	assert(body[0] == 1 && body[1] == 0);
+	conn_param *after = nng_pipe_cparam(cached);
+	assert(after != NULL && after != before && !nng_pipe_status(cached));
+	conn_param_free(after);
+	conn_param_free(before);
 	assert(expect_publish(&sub, 4, 1, true) == pid);
 	ack_publish(&sub, 1, pid);
 	expect_ping(&sub);
 	publish(&pub, 4, 1, false);
 	ack_publish(&sub, 1, expect_publish(&sub, 4, 1, false));
 	expect_ping(&sub);
+	// Mutate the transferred list and verify the new QoS takes effect.
+	subscribe(&sub, 4, 0);
+	publish(&pub, 4, 1, false);
+	expect_publish(&sub, 4, 0, false);
 	wire_close(&sub);
 	wire_close(&pub);
 	// A clean connection drops the persistent test session.
 	wire_open(&sub, url, 4, 'r');
 	wire_close(&sub);
-	printf("PASS session recovery %s\n", url);
+	printf("PASS session recovery %s -> %s\n", url, resume_url);
 }
 
 // A QoS reply can precede a topic rejection. Earlier valid publications
@@ -777,7 +758,8 @@ main(void)
 	}
 	for (size_t i = 0; i < transports; i++) {
 		test_packet_rejection(urls[i]);
-		test_session_recovery(urls[i]);
+		test_session_recovery(urls[i], urls[i]);
+		test_session_recovery(urls[i], urls[(i + 1) % transports]);
 	}
 	for (size_t i = 0; i < transports; i++) {
 		for (uint8_t version = 4; version <= 5; version++) {
