@@ -552,14 +552,23 @@ main(void)
 
 	// Fanout can hand multiple messages to the same AIO before the worker
 	// posts its next receive. Only that receive has a pending completion.
+	// The synthetic pipe has consumed its CONNACK without sending it, so
+	// a targeted PUBLISH exercises the waiting queue before it can write.
+	uint32_t destination = nni_pipe_id(second.pipe);
 	for (int i = 0; i < 3; i++) {
 		nng_msg *out;
 		CHECK(nng_msg_alloc(&out, 0) == 0);
 		nng_msg_set_cmd_type(out, CMD_PUBLISH);
+		if (i != 0) {
+			nng_aio_set_prov_data(ba, &destination);
+		}
+		nng_aio_set_timeout(ba, i == 2 ? 0 : 1000);
 		nng_aio_set_msg(ba, out);
-		nng_ctx_send(b, ba); // No destination pipe, consumes the message.
+		nng_ctx_send(b, ba);
 		CHECK(nng_aio_get_msg(ba) == NULL);
+		CHECK(!nng_aio_busy(ba));
 	}
+	nng_aio_set_timeout(ba, 1000);
 	nng_ctx_recv(b, ba);
 	nng_aio_cancel(ba);
 	CHECK(!nng_aio_busy(ba));
