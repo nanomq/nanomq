@@ -4897,10 +4897,22 @@ bridge_properties_parse(cJSON *json_prop, bool include_identifier)
 	return prop_list;
 }
 
+static size_t
+bridge_subscription_index(const conf_bridge_node *node, const char *filter)
+{
+	for (size_t i = 0; i < node->sub_count; i++) {
+		if (strcmp(node->sub_list[i]->remote_topic, filter) == 0) {
+			return i;
+		}
+	}
+	return node->sub_count;
+}
+
 // Reload replaces the socket in place. Keep its value while waiting for
 // the ACK so a reply from the old connection cannot change the new list.
 static conf_bridge_node *
-bridge_subscription_target(const char *name, nng_socket *sock, bool *v5)
+bridge_subscription_target(
+    const char *name, nng_socket *sock, bool *v5, topics **subs)
 {
 	conf_bridge *bridge = &get_global_conf()->bridge;
 	for (size_t i = 0; i < bridge->count; i++) {
@@ -4910,6 +4922,14 @@ bridge_subscription_target(const char *name, nng_socket *sock, bool *v5)
 		    (name == NULL || (node->name && strcmp(node->name, name) == 0))) {
 			*sock = *(nng_socket *) node->sock;
 			*v5   = node->proto_ver == MQTT_PROTOCOL_VERSION_v5;
+			// REST updates preserve the first rule's No Local setting.
+			for (size_t j = 0; *v5 && j < cvector_size(subs); j++) {
+				size_t k = bridge_subscription_index(
+				    node, subs[j]->remote_topic);
+				if (k < node->sub_count) {
+					subs[j]->nolocal = node->sub_list[k]->nolocal;
+				}
+			}
 			nng_mtx_unlock(node->mtx);
 			return node;
 		}
@@ -4956,11 +4976,9 @@ remove_bridge_subscriptions(
 static void
 store_bridge_subscription(conf_bridge_node *node, topics *sub)
 {
-	for (size_t i = 0; i < node->sub_count; i++) {
+	size_t i = bridge_subscription_index(node, sub->remote_topic);
+	if (i < node->sub_count) {
 		topics *rule = node->sub_list[i];
-		if (strcmp(rule->remote_topic, sub->remote_topic) != 0) {
-			continue;
-		}
 		nng_strfree(rule->local_topic);
 		rule->local_topic         = sub->local_topic;
 		rule->local_topic_len     = sub->local_topic_len;
@@ -5061,6 +5079,7 @@ post_mqtt_bridge_sub(http_msg *msg, const char *name)
 	}
 	if (cJSON_IsObject(json_prop)) {
 		sub_props = nng_zalloc(sizeof(conf_bridge_sub_properties));
+		conf_bridge_sub_properties_init(sub_props);
 		getNumberValue(
 		    json_prop, item, "identifier", sub_props->identifier, rv);
 		cJSON *up_array =
@@ -5092,7 +5111,8 @@ post_mqtt_bridge_sub(http_msg *msg, const char *name)
 
 	nng_socket        target;
 	bool              v5;
-	conf_bridge_node *node = bridge_subscription_target(name, &target, &v5);
+	conf_bridge_node *node =
+	    bridge_subscription_target(name, &target, &v5, sub_topics);
 	if (node != NULL) {
 		property *props = v5 ? bridge_properties_parse(json_prop, true) : NULL;
 		nng_mqtt_topic_qos *list = convert_topic_qos(sub_topics, sub_count);
@@ -5200,7 +5220,8 @@ post_mqtt_bridge_unsub(http_msg *msg, const char *name)
 
 	nng_socket        target;
 	bool              v5;
-	conf_bridge_node *node = bridge_subscription_target(name, &target, &v5);
+	conf_bridge_node *node =
+	    bridge_subscription_target(name, &target, &v5, NULL);
 	if (node != NULL) {
 		property *props = v5 ? bridge_properties_parse(json_prop, false) : NULL;
 		nng_mqtt_topic *list = convert_topic(unsub_topics, unsub_count);
