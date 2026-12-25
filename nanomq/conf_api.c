@@ -393,13 +393,17 @@ get_bridge_config(conf_bridge *bridge, const char *node_name)
 	
 	cJSON *bridge_node_obj = cJSON_CreateArray();
 	for (size_t i = 0; i < bridge->count; i++) {
-		if (node_name != NULL &&
-		    strcmp(node_name, bridge->nodes[i]->name) != 0) {
+		conf_bridge_node *node = bridge->nodes[i];
+		// Reload and dynamic subscriptions can replace the strings and lists.
+		if (node->mtx != NULL)
+			nng_mtx_lock(node->mtx);
+		if (node_name != NULL && strcmp(node_name, node->name) != 0) {
+			if (node->mtx != NULL)
+				nng_mtx_unlock(node->mtx);
 			continue;
 		}
 
-		conf_bridge_node *node     = bridge->nodes[i];
-		cJSON *           node_obj = cJSON_CreateObject();
+		cJSON *node_obj = cJSON_CreateObject();
 		cJSON_AddStringOrNullToObject(node_obj, "name", node->name);
 		cJSON_AddBoolToObject(node_obj, "enable", node->enable);
 		cJSON_AddNumberToObject(node_obj, "parallel", node->parallel);
@@ -471,6 +475,8 @@ get_bridge_config(conf_bridge *bridge, const char *node_name)
 		cJSON_AddItemToArray(bridge_node_obj, node_obj);
 
 		add_bridge_quic(node_obj, node);
+		if (node->mtx != NULL)
+			nng_mtx_unlock(node->mtx);
 	}
 
 	cJSON_AddItemToObject(bridge_obj, "nodes", bridge_node_obj);
@@ -536,7 +542,9 @@ preserve_bridge_secrets(cJSON *json, conf_bridge_node *node)
 		return rv;
 	}
 	const char *flags[] = { "enable", "verify_peer", "fail_if_no_peer_cert" };
-	bool values[] = { node->tls.enable, node->tls.verify_peer, node->tls.set_fail };
+	// An explicit ssl block enables TLS by default, as in the parser.
+	bool enable = cJSON_GetObjectItem(ssl, "enable") == NULL || node->tls.enable;
+	bool values[] = { enable, node->tls.verify_peer, node->tls.set_fail };
 	for (size_t i = 0; i < sizeof(flags) / sizeof(flags[0]); i++) {
 		cJSON *value = cJSON_GetObjectItem(ssl, flags[i]);
 		if (value == NULL || cJSON_IsNull(value)) {

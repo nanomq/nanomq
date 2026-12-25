@@ -32,8 +32,10 @@
 // until the REST handler releases the node mutex.
 extern int bridge_replace_socket(conf *, conf_bridge_node *, nng_socket *,
     nng_mqtt_client **);
+extern void bridge_apply_reload_options(conf *, conf_bridge_node *);
 
 #include <ctype.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -4467,6 +4469,30 @@ get_mqtt_bridge(http_msg *msg, const char *name)
 }
 
 
+// Preserve scalar defaults for omitted fields but give the parser its own
+// storage. Pending sends and the old dialer keep using the live node.
+static conf_bridge_node
+bridge_reload_candidate(const conf_bridge_node *node)
+{
+	conf_bridge_node next = *node;
+	next.name = next.address = next.host = next.clientid = NULL;
+	next.username = next.password = NULL;
+	next.will_topic = next.will_payload = NULL;
+	next.hybrid_servers = NULL;
+	next.conn_properties = NULL;
+	next.will_properties = NULL;
+	next.sub_properties = NULL;
+	next.forwards_list = next.sub_list = NULL;
+	next.forwards_count = next.sub_count = 0;
+	next.ctx_msgs = NULL;
+	next.connected = NULL;
+	next.sqlite = (conf_sqlite) { 0 };
+	next.dialer = NULL;
+	next.tls = (conf_tls) { 0 };
+	next.tcp = (conf_tcp) { 0 };
+	return next;
+}
+
 static http_msg
 put_mqtt_bridge(http_msg *msg, const char *name)
 {
@@ -4498,7 +4524,6 @@ put_mqtt_bridge(http_msg *msg, const char *name)
 		if (name != NULL && strcmp(node->name, name) != 0) {
 			continue;
 		}
-		// Old disconnect callbacks must not update the replacement's status.
 		bridge_param *reload_arg = (bridge_param *) node->bridge_arg;
 		if (reload_arg == NULL || reload_arg->sock == NULL) {
 			rv = NNG_ESTATE;
@@ -4510,80 +4535,69 @@ put_mqtt_bridge(http_msg *msg, const char *name)
 			break;
 		}
 #endif
-		nng_mtx_lock(node->mtx);
-		if ((rv = preserve_bridge_secrets(node_obj, node)) != 0) {
-			nng_mtx_unlock(node->mtx);
-			break;
-		}
-		nng_atomic_set_bool(reload_arg->reloading, true);
-		node->enable = false;
-		if (node->dialer != NULL) {
-			nng_dialer *old_dialer = node->dialer;
-			node->dialer = NULL;
-			nng_atomic_set_bool(node->connected, false);
-			// Dialer close waits for connect callbacks that take node->mtx.
-			nng_mtx_unlock(node->mtx);
-			nng_dialer_close(*old_dialer);
-			nng_free(old_dialer, sizeof(*old_dialer));
-			nng_mtx_lock(node->mtx);
-		}
-
-		// Disconnect callbacks retain the bridge node across hot reload. Keep
-		// its status flag alive until final bridge teardown. Every accessor
-		// must hold node->mtx: this pointer is transiently NULL here.
-		nng_atomic_bool *connected = node->connected;
-		nng_atomic_set_bool(connected, false);
-		node->connected = NULL;
-
-		// A Bridge Cache is only replaced when the payload asks for it.
-		// Silently resetting it would move the node's cache file and drop the
-		// backlog it still owes the remote broker.
-		conf_sqlite saved_sqlite = node->sqlite;
-		bool        keep_sqlite =
-		    (cJSON_GetObjectItem(node_obj, "cache") == NULL);
-		node->sqlite.mounted_file_path = NULL;
-
-		conf_bridge_node_destroy(node);
-		node->connected = connected;
-		conf_bridge_node_parse(node, &bridge->sqlite, node_obj);
-		if (keep_sqlite) {
-			conf_sqlite_reset(&node->sqlite);
-			node->sqlite = saved_sqlite;
-		} else {
-			conf_sqlite_reset(&saved_sqlite);
-		}
-		// The URL identifies the bridge; do not let a payload field or parser
-		// detail change the identity used by subsequent bridge operations.
 		char *node_name = nng_strdup(name);
 		if (node_name == NULL) {
-			node->enable = false;
-			nng_atomic_set_bool(reload_arg->reloading, false);
-			nng_mtx_unlock(node->mtx);
 			rv = NNG_ENOMEM;
 			break;
 		}
-		nng_strfree(node->name);
-		node->name = node_name;
-		node->parallel = parallel;
-		log_info("Bridge Reload: %s", name);
-		bridge->nodes[i] = node;
+
+		nng_mtx_lock(node->mtx);
+		if ((rv = preserve_bridge_secrets(node_obj, node)) != 0) {
+			nng_mtx_unlock(node->mtx);
+			nng_mtx_unlock(config->restapi_lk);
+			nng_strfree(node_name);
+			cJSON_Delete(req);
+			if (rv == NNG_EINVAL) {
+				return error_response(msg, NNG_HTTP_STATUS_BAD_REQUEST,
+				    REQ_PARAMS_JSON_FORMAT_ILLEGAL);
+			}
+			return error_response(msg,
+			    NNG_HTTP_STATUS_INTERNAL_SERVER_ERROR, UNKNOWN_MISTAKE);
+		}
+		conf_bridge_node next = bridge_reload_candidate(node);
+		nng_mtx_unlock(node->mtx);
+		// The parser deep-copies its defaults. An omitted cache inherits
+		// the current per-bridge path, without borrowing it from the old socket.
+		conf_bridge_node_parse(&next, &node->sqlite, node_obj);
+		nng_strfree(next.name);
+		next.name = node_name;
+		next.parallel = parallel;
+
 		nng_socket       retired_sock;
 		nng_mqtt_client *retired_client;
-		if ((rv = bridge_replace_socket(config, node, &retired_sock,
+		nng_mtx_lock(node->mtx);
+		if ((rv = bridge_replace_socket(config, &next, &retired_sock,
 		         &retired_client)) != 0) {
 			log_warn("bridge reload failed!");
-			// The old dialer has already closed. A later PUT can retry.
-			node->enable = false;
-			nng_atomic_set_bool(reload_arg->reloading, false);
 			nng_mtx_unlock(node->mtx);
+			nng_strfree(next.tcp.bind_interface);
+			conf_bridge_node_destroy(&next);
 		} else {
+			node->enable = false;
+			nng_atomic_set_bool(reload_arg->reloading, true);
+			nng_atomic_set_bool(node->connected, false);
 			nng_mtx_unlock(node->mtx);
 			// Closing a pending QoS send can call back into this node inline.
 			nng_close(retired_sock);
 			if (retired_client != NULL) {
 				nng_mqtt_client_free(retired_client, true);
 			}
+			nng_mtx_lock(node->mtx);
+			// Keep the status flag and the current resend state. The mutex
+			// itself is also read by callbacks outside this critical section.
+			next.connected = node->connected;
+			next.busy = node->busy;
+			node->connected = NULL;
+			nng_strfree(node->tcp.bind_interface);
+			conf_bridge_node_destroy(node);
+			size_t lock = offsetof(conf_bridge_node, mtx);
+			size_t after_lock = lock + sizeof(node->mtx);
+			memcpy(node, &next, lock);
+			memcpy((char *) node + after_lock, (char *) &next + after_lock,
+			    sizeof(next) - after_lock);
+			bridge_apply_reload_options(config, node);
 			nng_atomic_set_bool(reload_arg->reloading, false);
+			nng_mtx_unlock(node->mtx);
 			found = true;
 			if (node->enable == true) {
 				log_info("enabled bridge %s by reload!", node->name);
@@ -4615,10 +4629,6 @@ put_mqtt_bridge(http_msg *msg, const char *name)
 		cJSON_Delete(res_obj);
 		cJSON_Delete(req);
 		return res;
-	} else if (rv == NNG_EINVAL) {
-		cJSON_Delete(req);
-		return error_response(msg, NNG_HTTP_STATUS_BAD_REQUEST,
-		    REQ_PARAMS_JSON_FORMAT_ILLEGAL);
 	} else if (rv == NNG_ENOMEM) {
 		cJSON_Delete(req);
 		return error_response(msg,

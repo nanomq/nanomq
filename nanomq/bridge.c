@@ -1044,6 +1044,10 @@ bridge_quic_connect_cb(nng_pipe p, nng_pipe_ev ev, void *arg)
 	uint16_t      port;
 
 	nng_mtx_lock(node->mtx);
+	if (nng_atomic_get_bool(param->reloading)) {
+		nng_mtx_unlock(node->mtx);
+		return;
+	}
 	if (nng_atomic_get_bool(param->quic_subscribed)) {
 		nng_mtx_unlock(node->mtx);
 		return;
@@ -1139,94 +1143,8 @@ bridge_quic_disconnect_cb(nng_pipe p, nng_pipe_ev ev, void *arg)
 }
 
 static int
-bridge_quic_reload(nng_socket *sock, conf *config, conf_bridge_node *node, bridge_param *bridge_arg)
-{
-	int           rv;
-	nng_dialer    *dialer = (nng_dialer *) nng_zalloc(sizeof(*dialer));;
-	bool          sock_opened = false;
-
-	if (node->proto_ver == MQTT_PROTOCOL_VERSION_v5) {
-		if ((rv = nng_mqttv5_quic_client_open(sock)) != 0) {
-			log_error("Initializing mqttv5 quic client failed %d", rv);
-			goto error;
-		}
-	} else {
-		if ((rv = nng_mqtt_quic_client_open(sock)) != 0) {
-			log_error("Initializing mqttv quic client failed %d", rv);
-			goto error;
-		}
-	}
-	sock_opened = true;
-
-	apply_sqlite_config(sock, config, node, "mqtt_quic_client");
-	nng_socket_set_string(*sock, NNG_OPT_SOCKNAME, node->name);
-
-	if ((rv = nng_dialer_create(dialer, *sock, node->address))) {
-		log_error("nng_dialer_create failed %d", rv);
-		goto error;
-	}
-	node->dialer = dialer;
-
-	nng_duration duration = (nng_duration) node->backoff_max * 1000;
-	nng_dialer_set(*dialer, NNG_OPT_MQTT_RECONNECT_BACKOFF_MAX, &duration, sizeof(nng_duration));
-
-	bridge_arg->client = nng_mqtt_client_alloc(*sock, &send_callback, true);
-	if (bridge_arg->client == NULL) {
-		rv = NNG_ENOMEM;
-		goto error;
-	}
-	bridge_arg->cancel_timeout = node->cancel_timeout;
-
-	// create a CONNECT message
-	nng_msg *connmsg           = create_connect_msg(node);
-	bridge_arg->connmsg        = connmsg;
-	bridge_arg->cancel_timeout = node->cancel_timeout;
-	nng_atomic_set_bool(bridge_arg->quic_subscribed, false);
-
-	// TCP bridge does not support hot update of connmsg
-	if (0 != nng_dialer_set_ptr(*dialer, NNG_OPT_MQTT_CONNMSG, connmsg)) {
-		log_warn("Error in updating connmsg");
-	}
-	if (0 != nng_socket_set_ptr(*sock, NNG_OPT_MQTT_CONNMSG, connmsg)) {
-		log_warn("Error in updating connmsg");
-	}
-	if (0 != nng_dialer_set_bool(*dialer, NNG_OPT_MQTT_NO_LOCAL_V4, node->no_local_v4)) {
-		log_warn("Error in updating MQTT Version");
-	}
-	nano_set_quic_config(sock, node, dialer);
-	nng_mqtt_set_connect_cb(*sock, bridge_quic_connect_cb, bridge_arg);
-	nng_mqtt_set_disconnect_cb(*sock, bridge_quic_disconnect_cb, bridge_arg);
-
-	if (node->enable) {
-		rv = nng_dialer_start(*dialer, NNG_FLAG_NONBLOCK);
-		if (rv != 0) {
-			log_error("nng dialer start failed %d", rv);
-			goto error;
-		}
-	}
-
-	return 0;
-
-error:
-	if (bridge_arg->client != NULL) {
-		nng_mqtt_client_free(bridge_arg->client, true);
-		bridge_arg->client = NULL;
-	}
-	if (node->dialer == dialer) {
-		nng_dialer_close(*dialer);
-		node->dialer = NULL;
-	}
-	if (dialer != NULL) {
-		nng_free(dialer, sizeof(*dialer));
-	}
-	if (sock_opened) {
-		nng_close(*sock);
-	}
-	return rv;
-}
-
-static int
-bridge_quic_client(nng_socket *sock, conf *config, conf_bridge_node *node, bridge_param *bridge_arg)
+bridge_quic_client(nng_socket *sock, conf *config, conf_bridge_node *node,
+    bridge_param *out, bool reload)
 {
 	int           rv;
 	nng_dialer    *dialer = (nng_dialer *) nng_zalloc(sizeof(*dialer));
@@ -1247,7 +1165,9 @@ bridge_quic_client(nng_socket *sock, conf *config, conf_bridge_node *node, bridg
 	}
 
 	sock_opened = true;
-	apply_sqlite_config(sock, config, node, "mqtt_quic_client");
+	if (!reload) {
+		apply_sqlite_config(sock, config, node, "mqtt_quic_client");
+	}
 	nng_socket_set_string(*sock, NNG_OPT_SOCKNAME, node->name);
 
 	if ((rv = nng_dialer_create(dialer, *sock, node->address))) {
@@ -1258,23 +1178,23 @@ bridge_quic_client(nng_socket *sock, conf *config, conf_bridge_node *node, bridg
 
 	nng_duration duration = (nng_duration) node->backoff_max * 1000;
 	nng_dialer_set(*dialer, NNG_OPT_MQTT_RECONNECT_BACKOFF_MAX, &duration, sizeof(nng_duration));
-	nng_dialer_set_bool(*dialer, NNG_OPT_QUIC_ENABLE_0RTT, true);
-	if (node->multi_stream) {
-		//better remove the option from dialer
-		nng_dialer_set_bool(*dialer, NNG_OPT_QUIC_ENABLE_MULTISTREAM, true);
-		nng_socket_set_bool(*sock, NNG_OPT_QUIC_ENABLE_MULTISTREAM, true);
+	if (!reload) {
+		nng_dialer_set_bool(*dialer, NNG_OPT_QUIC_ENABLE_0RTT, true);
+		if (node->multi_stream) {
+			nng_dialer_set_bool(*dialer, NNG_OPT_QUIC_ENABLE_MULTISTREAM, true);
+			nng_socket_set_bool(*sock, NNG_OPT_QUIC_ENABLE_MULTISTREAM, true);
+		}
 	}
-	bridge_arg->client = nng_mqtt_client_alloc(*sock, &send_callback, true);
-	if (bridge_arg->client == NULL) {
+	out->client = nng_mqtt_client_alloc(*sock, &send_callback, true);
+	if (out->client == NULL) {
 		rv = NNG_ENOMEM;
 		goto error;
 	}
-	bridge_arg->cancel_timeout = node->cancel_timeout;
 
 	// create a CONNECT message
-	nng_msg *connmsg           = create_connect_msg(node);
-	bridge_arg->connmsg        = connmsg;
-	bridge_arg->cancel_timeout = node->cancel_timeout;
+	nng_msg *connmsg    = create_connect_msg(node);
+	out->connmsg        = connmsg;
+	out->cancel_timeout = node->cancel_timeout;
 
 	// QUIC bridge does not support hot update of connmsg as well
 	if (0 != nng_dialer_set_ptr(*dialer, NNG_OPT_MQTT_CONNMSG, connmsg)) {
@@ -1286,11 +1206,13 @@ bridge_quic_client(nng_socket *sock, conf *config, conf_bridge_node *node, bridg
 	if (0 != nng_socket_set_ptr(*sock, NNG_OPT_MQTT_CONNMSG, connmsg)) {
 		log_warn("Error in updating connmsg");
 	}
-	nano_set_quic_config(sock, node, dialer);
-	nng_mqtt_set_connect_cb(*sock, bridge_quic_connect_cb, bridge_arg);
-	nng_mqtt_set_disconnect_cb(*sock, bridge_quic_disconnect_cb, bridge_arg);
+	if (!reload) {
+		nano_set_quic_config(sock, node, dialer);
+	}
+	nng_mqtt_set_connect_cb(*sock, bridge_quic_connect_cb, node->bridge_arg);
+	nng_mqtt_set_disconnect_cb(*sock, bridge_quic_disconnect_cb, node->bridge_arg);
 
-	if (node->enable) {
+	if (!reload && node->enable) {
 		rv = nng_dialer_start(*dialer, NNG_FLAG_NONBLOCK);
 		if (rv != 0) {
 			log_error("nng dialer start failed %d", rv);
@@ -1299,9 +1221,9 @@ bridge_quic_client(nng_socket *sock, conf *config, conf_bridge_node *node, bridg
 	}
 	return 0;
 error:
-	if (bridge_arg->client != NULL) {
-		nng_mqtt_client_free(bridge_arg->client, true);
-		bridge_arg->client = NULL;
+	if (out->client != NULL) {
+		nng_mqtt_client_free(out->client, true);
+		out->client = NULL;
 	}
 	if (node->dialer == dialer) {
 		nng_dialer_close(*dialer);
@@ -1327,6 +1249,10 @@ bridge_tcp_connect_cb(nng_pipe p, nng_pipe_ev ev, void *arg)
 	int           reason = 0;
 
 	nng_mtx_lock(node->mtx);
+	if (nng_atomic_get_bool(param->reloading)) {
+		nng_mtx_unlock(node->mtx);
+		return;
+	}
 	// get connect reason
 	nng_pipe_get_int(p, NNG_OPT_MQTT_CONNECT_REASON, &reason);
 	if (reason != 0) {
@@ -1413,133 +1339,8 @@ bridge_tcp_disconnect_cb(nng_pipe p, nng_pipe_ev ev, void *arg)
 
 
 static int
-bridge_tcp_reload(nng_socket *sock, conf *config, conf_bridge_node *node, bridge_param *bridge_arg)
-{
-	int           rv;
-	nng_dialer    *dialer = (nng_dialer *) nng_zalloc(sizeof(*dialer));
-	bool          sock_opened = false;
-
-	if (node->proto_ver == MQTT_PROTOCOL_VERSION_v5) {
-		if ((rv = nng_mqttv5_client_open(sock)) != 0) {
-			log_error(" nng_mqttv5_client_open failed %d", rv);
-			goto error;
-		}
-	} else {
-		if ((rv = nng_mqtt_client_open(sock)) != 0) {
-			log_error(" nng_mqtt_client_open failed %d", rv);
-			goto error;
-		}
-	}
-	sock_opened = true;
-
-	apply_sqlite_config(sock, config, node, "mqtt_client");
-	nng_socket_set_string(*sock, NNG_OPT_SOCKNAME, node->name);
-
-	if ((rv = nng_dialer_create(dialer, *sock, node->address))) {
-		log_error("nng_dialer_create failed %d", rv);
-		goto error;
-	}
-	node->dialer = dialer;
-
-	nng_duration duration = (nng_duration) node->backoff_max * 1000;
-	nng_dialer_set(*dialer, NNG_OPT_MQTT_RECONNECT_BACKOFF_MAX, &duration, sizeof(nng_duration));
-
-	// Set TCP options as well
-	if (node->tcp.enable) {
-		// set bridge dialer tcp options
-		bool nodelay   = node->tcp.nodelay == 1 ? true : false;
-		bool keepalive = node->tcp.keepalive == 1 ? true : false;
-		nng_dialer_set(
-		    *dialer, NNG_OPT_TCP_NODELAY, &nodelay, sizeof(bool));
-		nng_dialer_set(
-		    *dialer, NNG_OPT_TCP_KEEPALIVE, &keepalive, sizeof(bool));
-		if (node->tcp.bind_interface)
-			nng_dialer_set_string(*dialer,
-			    NNG_OPT_TCP_BINDTODEVICE, node->tcp.bind_interface);
-		if (node->tcp.keepalive == 1) {
-			nng_dialer_set(*dialer, NNG_OPT_TCP_QUICKACK,
-			    &(node->tcp.quickack), sizeof(int));
-			nng_dialer_set(*dialer, NNG_OPT_TCP_KEEPIDLE,
-			    &(node->tcp.keepidle), sizeof(int));
-			nng_dialer_set(*dialer, NNG_OPT_TCP_KEEPINTVL,
-			    &(node->tcp.keepintvl), sizeof(int));
-			nng_dialer_set(*dialer, NNG_OPT_TCP_KEEPCNT,
-			    &(node->tcp.keepcnt), sizeof(int));
-			nng_dialer_set(*dialer, NNG_OPT_TCP_SENDTIMEO,
-			    &(node->tcp.sendtimeo), sizeof(int));
-			nng_dialer_set(*dialer, NNG_OPT_TCP_RECVTIMEO,
-			    &(node->tcp.recvtimeo), sizeof(int));
-		}
-	}
-
-#ifdef NNG_SUPP_TLS
-	if (node->tls.enable) {
-		if ((rv = init_dialer_tls(*dialer, node->tls.ca,
-		         node->tls.cert, node->tls.key, node->tls.key_password,
-		         node->tls.sni, node->tls.verify_peer)) != 0) {
-			log_error("init_dialer_tls failed %d", rv);
-			goto error;
-		}
-	}
-#endif
-
-	bridge_arg->client = nng_mqtt_client_alloc(*sock, &send_callback, true);
-	if (bridge_arg->client == NULL) {
-		rv = NNG_ENOMEM;
-		goto error;
-	}
-	bridge_arg->cancel_timeout = node->cancel_timeout;
-
-	// create a CONNECT message
-	nng_msg *connmsg           = create_connect_msg(node);
-	bridge_arg->connmsg        = connmsg;
-	bridge_arg->cancel_timeout = node->cancel_timeout;
-	// TCP bridge does not support hot update of connmsg
-	if (0 != nng_dialer_set_ptr(*dialer, NNG_OPT_MQTT_CONNMSG, connmsg)) {
-		log_warn("Error in updating connmsg");
-	}
-	if (0 != nng_dialer_set_bool(*dialer, NNG_OPT_MQTT_NO_LOCAL_V4, node->no_local_v4)) {
-		log_warn("Error in updating MQTT Version");
-	}
-	if (0 != nng_socket_set_ptr(*sock, NNG_OPT_MQTT_CONNMSG, connmsg)) {
-		log_warn("Error in updating connmsg");
-	}
-	nng_duration retry = node->resend_interval;
-	nng_socket_set_ms(*sock, NNG_OPT_MQTT_RETRY_INTERVAL, retry);
-	nng_time retry_wait = node->resend_wait;
-	nng_socket_set_uint64(*sock, NNG_OPT_MQTT_RETRY_WAIT_TIME, retry_wait);
-	nng_mqtt_set_connect_cb(*sock, bridge_tcp_connect_cb, bridge_arg);
-	nng_mqtt_set_disconnect_cb(*sock, bridge_tcp_disconnect_cb, bridge_arg);
-
-	if (node->enable) {
-		rv = nng_dialer_start(*dialer, NNG_FLAG_NONBLOCK);
-		if (rv != 0) {
-			log_warn("nng_dialer_start %d %s", rv, node->clientid);
-			goto error;
-		}
-	}
-	return 0;
-error:
-	if (bridge_arg->client != NULL) {
-		nng_mqtt_client_free(bridge_arg->client, true);
-		bridge_arg->client = NULL;
-	}
-	if (node->dialer == dialer) {
-		nng_dialer_close(*dialer);
-		node->dialer = NULL;
-	}
-	if (dialer) {
-		nng_free(dialer, sizeof(*dialer));
-	}
-	if (sock_opened) {
-		nng_close(*sock);
-	}
-	return rv;
-}
-
-
-static int
-bridge_tcp_client(nng_socket *sock, conf *config, conf_bridge_node *node, bridge_param *bridge_arg)
+bridge_tcp_client(nng_socket *sock, conf *config, conf_bridge_node *node,
+    bridge_param *out, bool reload)
 {
 	int           rv;
 	nng_dialer    *dialer = (nng_dialer *) nng_zalloc(sizeof(*dialer));
@@ -1559,7 +1360,9 @@ bridge_tcp_client(nng_socket *sock, conf *config, conf_bridge_node *node, bridge
 	}
 	sock_opened = true;
 
-	apply_sqlite_config(sock, config, node, "mqtt_client");
+	if (!reload) {
+		apply_sqlite_config(sock, config, node, "mqtt_client");
+	}
 	nng_socket_set_string(*sock, NNG_OPT_SOCKNAME, node->name);
 
 	if ((rv = nng_dialer_create(dialer, *sock, node->address))) {
@@ -1600,17 +1403,26 @@ bridge_tcp_client(nng_socket *sock, conf *config, conf_bridge_node *node, bridge
 
 #ifdef NNG_SUPP_TLS
 	if (node->tls.enable) {
-		if ((rv = init_dialer_tls(*dialer, node->tls.ca,
-		         node->tls.cert, node->tls.key, node->tls.key_password,
-		         node->tls.sni, node->tls.verify_peer)) != 0) {
+		// The parser leaves the data NULL if a configured file cannot
+		// be read. Do not replace a live bridge with that configuration.
+		const conf_tls *tls = &node->tls;
+		if (reload && ((tls->cafile && *tls->cafile && !tls->ca) ||
+		        (tls->certfile && *tls->certfile && !tls->cert) ||
+		        (tls->keyfile && *tls->keyfile && !tls->key) ||
+		        ((tls->cert == NULL) != (tls->key == NULL)))) {
+			rv = NNG_EINVAL;
+			goto error;
+		}
+		if ((rv = init_dialer_tls(*dialer, tls->ca, tls->cert, tls->key,
+		         tls->key_password, tls->sni, tls->verify_peer)) != 0) {
 			log_error("init_dialer_tls failed %d", rv);
 			goto error;
 		}
 	}
 #endif
 
-	bridge_arg->client = nng_mqtt_client_alloc(*sock, &send_callback, true);
-	if (bridge_arg->client == NULL) {
+	out->client = nng_mqtt_client_alloc(*sock, &send_callback, true);
+	if (out->client == NULL) {
 		rv = NNG_ENOMEM;
 		goto error;
 	}
@@ -1620,9 +1432,9 @@ bridge_tcp_client(nng_socket *sock, conf *config, conf_bridge_node *node, bridge
 	nng_time retry_wait = node->resend_wait;
 	nng_socket_set_uint64(*sock, NNG_OPT_MQTT_RETRY_WAIT_TIME, retry_wait);
 	// create a CONNECT message
-	nng_msg *connmsg = create_connect_msg(node);
-	bridge_arg->connmsg = connmsg;
-	bridge_arg->cancel_timeout = node->cancel_timeout;
+	nng_msg *connmsg    = create_connect_msg(node);
+	out->connmsg        = connmsg;
+	out->cancel_timeout = node->cancel_timeout;
 
 	// TCP bridge does not support hot update of connmsg
 	if (0 != nng_dialer_set_ptr(*dialer, NNG_OPT_MQTT_CONNMSG, connmsg)) {
@@ -1634,11 +1446,10 @@ bridge_tcp_client(nng_socket *sock, conf *config, conf_bridge_node *node, bridge
 	if (0 != nng_socket_set_ptr(*sock, NNG_OPT_MQTT_CONNMSG, connmsg)) {
 		log_warn("Error in updating connmsg");
 	}
-	nng_mqtt_set_connect_cb(*sock, bridge_tcp_connect_cb, bridge_arg);
-	nng_mqtt_set_disconnect_cb(*sock, bridge_tcp_disconnect_cb, bridge_arg);
+	nng_mqtt_set_connect_cb(*sock, bridge_tcp_connect_cb, node->bridge_arg);
+	nng_mqtt_set_disconnect_cb(*sock, bridge_tcp_disconnect_cb, node->bridge_arg);
 
-
-	if (node->enable) {
+	if (!reload && node->enable) {
 		rv = nng_dialer_start(*dialer, NNG_FLAG_NONBLOCK);
 		if (rv != 0) {
 			log_error("nng dialer start failed %d", rv);
@@ -1647,9 +1458,9 @@ bridge_tcp_client(nng_socket *sock, conf *config, conf_bridge_node *node, bridge
 	}
 	return 0;
 error:
-	if (bridge_arg->client != NULL) {
-		nng_mqtt_client_free(bridge_arg->client, true);
-		bridge_arg->client = NULL;
+	if (out->client != NULL) {
+		nng_mqtt_client_free(out->client, true);
+		out->client = NULL;
 	}
 	if (node->dialer == dialer) {
 		nng_dialer_close(*dialer);
@@ -1681,7 +1492,10 @@ static void
 bridge_resend_next_locked(conf_bridge_node *node)
 {
 	nng_msg *msg;
-	if (node->busy || node->ctx_msgs == NULL || !bridge_can_send(node) ||
+	if (node->busy || node->ctx_msgs == NULL || nng_lmq_empty(node->ctx_msgs))
+		return;
+	bridge_param *param = node->bridge_arg;
+	if (nng_atomic_get_bool(param->reloading) || !bridge_can_send(node) ||
 	    nng_lmq_get(node->ctx_msgs, &msg) != 0)
 		return;
 	node->busy = true;
@@ -1756,10 +1570,10 @@ bridge_client(nng_socket *sock, conf *config, conf_bridge_node *node)
 
 	if (0 == strncmp(node->address, tcp_scheme, strlen(tcp_scheme)) ||
 	    0 == strncmp(node->address, tls_scheme, strlen(tls_scheme))) {
-		rv = bridge_tcp_client(sock, config, node, bridge_arg);
+		rv = bridge_tcp_client(sock, config, node, bridge_arg, false);
 #if defined(SUPP_QUIC)
 	} else if (0 == strncmp(node->address, quic_scheme, strlen(quic_scheme))) {
-		rv = bridge_quic_client(sock, config, node, bridge_arg);
+		rv = bridge_quic_client(sock, config, node, bridge_arg, false);
 #endif
 	} else {
 		log_error("Unsupported bridge protocol.\n");
@@ -1951,6 +1765,21 @@ done:
 	return rv;
 }
 
+// The SDK stores both the node and &node->sqlite. Bind them only after
+// committing a REST candidate and before starting the new dialer.
+void
+bridge_apply_reload_options(conf *config, conf_bridge_node *node)
+{
+#if defined(SUPP_QUIC)
+	if (strncmp(node->address, quic_scheme, strlen(quic_scheme)) == 0) {
+		apply_sqlite_config(node->sock, config, node, "mqtt_quic_client");
+		nano_set_quic_config(node->sock, node, node->dialer);
+		return;
+	}
+#endif
+	apply_sqlite_config(node->sock, config, node, "mqtt_client");
+}
+
 // On success the caller owns the old socket and client and closes them
 // after releasing any lock that their completion callbacks acquire.
 int
@@ -1979,53 +1808,59 @@ bridge_replace_socket(conf *config, conf_bridge_node *node,
 	}
 #endif
 
-	nng_socket *tsock;
-	nng_socket *new = (nng_socket *) nng_alloc(sizeof(nng_socket));
-	if (new == NULL) {
-		return -1;
+	bridge_param *param = node->bridge_arg;
+	if (param == NULL || param->sock == NULL) {
+		return NNG_ESTATE;
 	}
 
-	bridge_param    *bridge_arg = (bridge_param *) node->bridge_arg;
-	nng_mqtt_client *old_client = bridge_arg->client;
-	tsock                       = bridge_arg->sock;
+	if (node->proto_ver != MQTT_PROTOCOL_VERSION_v311 &&
+	    node->proto_ver != MQTT_PROTOCOL_VERSION_v5) {
+		return NNG_EINVAL;
+	}
 
 	nng_mtx_lock(reload_lock);
-	bool _enable = node->enable;
-	node->enable = false;
-	bridge_arg->client = NULL;
+	nng_socket   next       = NNG_SOCKET_INITIALIZER;
+	nng_dialer  *old_dialer = param->config->dialer;
+	bridge_param pending    = { 0 };
 
-	// socket reuse and open a new mqtt connection
-	if (0 == strncmp(node->address, tcp_scheme, strlen(tcp_scheme)) ||
-	    0 == strncmp(node->address, tls_scheme, strlen(tls_scheme))) {
-		rv = bridge_tcp_reload(new, config, node, bridge_arg);
+	// Prepare a stopped endpoint. Callbacks always refer to the live
+	// node->bridge_arg, never to this temporary result.
 #if defined(SUPP_QUIC)
-	} else if (0 ==
-	    strncmp(node->address, quic_scheme, strlen(quic_scheme))) {
-		rv = bridge_quic_reload(new, config, node, bridge_arg);
+	if (strncmp(node->address, quic_scheme, strlen(quic_scheme)) == 0) {
+		rv = bridge_quic_client(&next, config, node, &pending, true);
+	} else
 #endif
-	} else {
-		log_error("Unsupported bridge protocol.\n");
-		bridge_arg->client = old_client;
-		node->enable       = _enable;
-		nng_mtx_unlock(reload_lock);
-		nng_free(new, sizeof(nng_socket));
-		return -1;
+	{
+		rv = bridge_tcp_client(&next, config, node, &pending, true);
+	}
+	if (rv == 0 && (rv = nng_sock_replace(*param->sock, next)) != 0) {
+		nng_close(next);
+		nng_mqtt_client_free(pending.client, true);
+		nng_free(node->dialer, sizeof(*node->dialer));
 	}
 	if (rv != 0) {
 		log_error("Bridge reload failed on initialization: %d", rv);
-		bridge_arg->client = old_client;
-		node->enable       = _enable;
+		node->dialer = node == param->config ? old_dialer : NULL;
 		nng_mtx_unlock(reload_lock);
-		nng_free(new, sizeof(nng_socket));
 		return rv;
 	}
-	nng_sock_replace(*tsock, *new);
-	node->sock       = new;
-	node->enable     = _enable;
-	bridge_arg->sock = new;
-	*retired_sock    = *tsock;
-	*retired_client  = old_client;
-	nng_free(tsock, sizeof(*tsock));
+	*retired_sock         = *param->sock;
+	*retired_client       = param->client;
+	*param->sock          = next;
+	param->client         = pending.client;
+	param->connmsg        = pending.connmsg;
+	param->cancel_timeout = pending.cancel_timeout;
+	nng_atomic_set_bool(param->quic_subscribed, false);
+	if (old_dialer != NULL) {
+		// The retired socket owns the dialer endpoint.
+		nng_free(old_dialer, sizeof(*old_dialer));
+		if (node != param->config) {
+			param->config->dialer = NULL;
+		}
+	}
+	if (node == param->config) {
+		bridge_apply_reload_options(config, node);
+	}
 	nng_mtx_unlock(reload_lock);
 	return 0;
 }
@@ -2088,9 +1923,8 @@ bridge_sub_handler(nano_work *work)
 
 		for (size_t t = 0; t < work->config->bridge.count; t++) {
 			conf_bridge_node *node = work->config->bridge.nodes[t];
-			bridge_param *param = node->bridge_arg;
 			nng_mtx_lock(node->mtx);
-			// Reload can temporarily detach the MQTT client.
+			bridge_param *param = node->bridge_arg;
 			if (!node->enable || !node->transparent || param == NULL ||
 			    param->client == NULL) {
 				nng_mtx_unlock(node->mtx);
