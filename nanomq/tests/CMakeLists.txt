@@ -9,7 +9,7 @@ if(NANOMQ_TESTS AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT BUILD_SHARED_LIBS
     endforeach()
     nanomq_test(broker_recv_error_test)
     set_property(TARGET broker_recv_error_test APPEND_STRING PROPERTY
-        LINK_FLAGS " -Wl,--wrap=nng_ctx_recv")
+        LINK_FLAGS " -Wl,--wrap=nng_ctx_recv,--wrap=nng_aio_finish,--wrap=nano_encode_publish_msg")
     # GNU-compatible linker wrapping keeps fault injection out of production.
     nanomq_test(unsub_failure_contract_test)
     foreach(unsub_symbol decode_unsub_msg unsub_ctx_handle bridge_sub_handler
