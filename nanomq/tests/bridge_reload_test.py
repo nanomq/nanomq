@@ -31,19 +31,61 @@ def packet(sock, expected):
     return receive(sock, size)
 
 
-def put(port, node, expected):
+def request(port, method, path, data=None):
     conn = http.client.HTTPConnection(HOST, port, timeout=5)
+    token = base64.b64encode(b"test:bridge-test").decode()
+    conn.request(method, "/api/v4/bridges/" + path,
+                 json.dumps(data) if data is not None else None,
+                 {"Authorization": "Basic " + token, "Content-Type": "application/json"})
+    return conn
+
+
+def result(conn, expected):
     try:
-        token = base64.b64encode(b"test:bridge-test").decode()
-        conn.request("PUT", "/api/v4/bridges/local", json.dumps({"local": node}),
-                     {"Authorization": "Basic " + token, "Content-Type": "application/json"})
         with conn.getresponse() as response:
             body = response.read()
             assert response.status == expected, (response.status, body)
             if expected == 200:
-                assert json.loads(body)["code"] == 0, body
+                data = json.loads(body)
+                assert data["code"] == 0, body
+                return data
     finally:
         conn.close()
+
+
+def put(port, node, expected):
+    result(request(port, "PUT", "local", {"local": node}), expected)
+
+
+def current_topics(port):
+    config = result(request(port, "GET", "local"), 200)
+    current = config["data"]["bridge"]["nodes"][0]["subscription"]
+    return [entry["remote_topic"] for entry in current]
+
+
+def subscriptions(port, peer, version):
+    topics = ["one", "two"]
+    sub = [{"remote_topic": t, "local_topic": "local/" + t, "qos": 1} for t in topics]
+    unsub = [{"topic": t} for t in topics]
+
+    def exchange(action, ack_type, codes, status, expected):
+        subscribe = action == "sub"
+        payload = {"subscription": sub} if subscribe else {"unsubscription": unsub}
+        conn = request(port, "POST", action + "/local", {"data": payload})
+        packet_id = packet(peer, 0x82 if subscribe else 0xA2)[:2]
+        ack = packet_id + (b"\x00" if version == 5 else b"") + codes
+        peer.sendall(bytes([ack_type, len(ack)]) + ack)
+        result(conn, status)
+        assert current_topics(port) == expected
+
+    # A short, rejected or unrelated ACK must not commit a two-topic change.
+    exchange("sub", 0x90, b"\x01", 400, [])
+    exchange("sub", 0x90, b"\x01\x87" if version == 5 else b"\x01\x80", 400, [])
+    exchange("sub", 0xB0, b"\x00\x00" if version == 5 else b"", 400, [])
+    exchange("sub", 0x90, b"\x01\x01", 200, topics)
+    if version == 5:
+        exchange("unsub", 0xB0, b"\x00\x87", 400, topics)
+    exchange("unsub", 0xB0, b"\x00\x11" if version == 5 else b"", 200, [])
 
 
 def connack(peer, clientid, version):
@@ -92,6 +134,19 @@ def check(folder, upstream, local, http_port, server, version):
     with upstream.accept()[0] as peer:
         connack(peer, b"updated", version)
         peer.sendall(forward(local, peer, 3, b"new"))
+        subscriptions(http_port, peer, version)
+
+        # Replace the socket while REST is still waiting for its SUBACK.
+        payload = {"data": {"subscription": [
+            {"remote_topic": "prior", "local_topic": "local/prior", "qos": 1}]}}
+        pending = request(http_port, "POST", "sub/local", payload)
+        packet(peer, 0x82)
+        put(http_port, {**replacement, "clientid": "next-client"}, 200)
+        result(pending, 400)
+    with upstream.accept()[0] as peer:
+        connack(peer, b"next-client", version)
+        peer.sendall(forward(local, peer, 4, b"new"))
+        assert current_topics(http_port) == []
 
 
 def main(binary, version):
@@ -143,7 +198,7 @@ bridges.mqtt.local {{
                 if proc.poll() is None:
                     proc.kill()
                 proc.wait()
-        print(f"PASS MQTT level {version}: TLS reload rejected with QoS 1 pending, old bridge preserved, retry succeeded")
+        print(f"PASS MQTT level {version}: reload rollback, QoS 1, retry and subscription ACKs")
 
 
 if __name__ == "__main__":
