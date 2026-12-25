@@ -834,42 +834,34 @@ server_cb(void *arg)
 				    NULL);
 			}
 
-			// copy the mountpoint first, setting NULL frees the original
-			char *saved_mp = NULL;
-			if (has_will && msg != NULL) {
-				const char *cur_mp = conn_param_get_mount_point(work->cparam);
-				if (cur_mp != NULL &&
-				    (saved_mp = nng_strdup(cur_mp)) == NULL) {
-					log_error("will msg dropped: out of memory");
-					nng_msg_free(msg);
-					msg = NULL;
-				}
-			}
-
-			if (has_will && msg != NULL) {
+			// Drop the notification reference before either AIO handoff.
+			// Only a successfully processed Will transfers the other to WAIT.
+			conn_param_free(work->cparam);
+			if (msg != NULL) {
 				work->msg  = msg;
 				work->flag = CMD_PUBLISH;
-				// suspend mountpoint
-				conn_param_set_mount_point(work->cparam, NULL);
-				handle_pub(work, work->pipe_ct,
-				    conn_param_get_protover(work->cparam), false);
-				conn_param_set_mount_point(work->cparam, saved_mp);
-				nng_strfree(saved_mp);
-				work->state = WAIT;
-				nng_aio_finish(work->aio, 0);
-			} else {
-				if (work->msg != NULL)
-					nng_msg_free(work->msg);
-				work->msg   = NULL;
-				work->state = RECV;
-				if (work->proto == PROTO_MQTT_BROKER) {
-					nng_ctx_recv(work->ctx, work->aio);
-				} else {
-					nng_ctx_recv(work->extra_ctx, work->aio);
+				if (handle_pub(work, work->pipe_ct,
+				        conn_param_get_protover(work->cparam), false) ==
+				    NNG_MQTT_SUCCESS) {
+					work->state = WAIT;
+					nng_aio_finish(work->aio, 0);
+					break;
 				}
+				free_pub_packet(work->pub_packet);
+				work->pub_packet = NULL;
+				nng_msg_free(work->msg);
+				work->msg = NULL;
 			}
-			// for notification clone & WAIT state
+
 			conn_param_free(work->cparam);
+			work->cparam = NULL;
+			work->flag   = 0;
+			work->state  = RECV;
+			if (work->proto == PROTO_MQTT_BROKER) {
+				nng_ctx_recv(work->ctx, work->aio);
+			} else {
+				nng_ctx_recv(work->extra_ctx, work->aio);
+			}
 		}
 		break;
 	case CLOSE:

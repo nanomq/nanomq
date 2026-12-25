@@ -1723,12 +1723,14 @@ handle_pub(nano_work *work, struct pipe_content *pipe_ct, uint8_t proto,
 
 	topic = work->pub_packet->var_header.publish.topic_name.body;
 
-	// internal/plugin-facing topic is always the mount_point-prefixed
-	// one; $SYS and unmounted listeners are left untouched (see nanomq.h)
-	if (!is_event && work->cparam) {
+	// The transport already prefixed the Will topic at CONNECT. Keep the
+	// shared connection parameters intact and still run the ACL checks.
+	const char *mount;
+	if (!is_event && work->cparam &&
+	    (mount = conn_param_get_mount_point(work->cparam)) != NULL &&
+	    work->state != END) {
 		bool  oom       = false;
-		char *rewritten = nmq_mount_point_prepend(
-		    conn_param_get_mount_point(work->cparam), topic, len, &oom);
+		char *rewritten = nmq_mount_point_prepend(mount, topic, len, &oom);
 		if (oom) {
 			log_error("mount_point rewrite failed: out of memory");
 			return UNSPECIFIED_ERROR;

@@ -6,6 +6,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 extern void server_cb(void *);
 
@@ -16,17 +17,52 @@ extern void server_cb(void *);
 
 static unsigned receives;
 static uint32_t received_ctx;
+static conn_param *will_cp;
+enum will_mode { NO_WILL, SEND_WILL, FAIL_WILL, TRUNCATE_WILL };
+static enum will_mode encoding;
+
+extern void __real_nng_aio_finish(nng_aio *, int);
+extern nng_msg *__real_nano_encode_publish_msg(uint8_t, uint8_t, bool, bool,
+    const uint8_t *, uint32_t, property *, const char *, const char *);
+
+nng_msg *
+__wrap_nano_encode_publish_msg(uint8_t ver, uint8_t qos, bool retain, bool dup,
+    const uint8_t *payload, uint32_t len, property *props, const char *topic,
+    const char *suffix)
+{
+	if (encoding == FAIL_WILL) {
+		return NULL;
+	}
+	nng_msg *msg = __real_nano_encode_publish_msg(
+	    ver, qos, retain, dup, payload, len, props, topic, suffix);
+	if (encoding == TRUNCATE_WILL) {
+		CHECK(msg != NULL && nng_msg_chop(msg, 1) == 0);
+	}
+	return msg;
+}
+
+void
+__wrap_nng_aio_finish(nng_aio *aio, int rv)
+{
+	if (will_cp != NULL) {
+		CHECK(conn_param_ref(will_cp) == 2); // observer and WAIT
+	}
+	__real_nng_aio_finish(aio, rv);
+}
 
 void
 __wrap_nng_ctx_recv(nng_ctx ctx, nng_aio *aio)
 {
 	(void) aio;
+	if (will_cp != NULL) {
+		CHECK(conn_param_ref(will_cp) == 1); // observer only
+	}
 	received_ctx = ctx.id;
 	receives++;
 }
 
 static void
-check_event_completion(bool bridge, bool disconnect)
+check_event_completion(bool bridge, bool disconnect, enum will_mode will)
 {
 	conf cfg = { 0 };
 	struct pipe_content pipes = { 0 };
@@ -35,10 +71,16 @@ check_event_completion(bool bridge, bool disconnect)
 	    .ctx = { .id = 1 }, .extra_ctx = { .id = 2 } };
 	conn_param *cp;
 	CHECK(conn_param_alloc(&cp) == 0);
-	// Decode a clean-session CONNECT without a will, as the transport does.
 	uint8_t connect[] = "\x10\x1b\x00\x04MQTT\x04\x02\x00\x1e\x00\x0f"
-	                    "disconnect-test";
-	CHECK(conn_handler(connect, cp, sizeof(connect) - 1) == 0);
+	                    "disconnect-test\0\1t\0\1x";
+	if (will != NO_WILL) {
+		connect[1] += 6;
+		connect[9] |= 4;
+	}
+	CHECK(conn_handler(connect, cp, connect[1] + 2) == 0);
+	if (will != NO_WILL) {
+		conn_param_apply_mount_point(cp, "mount");
+	}
 	dbtree_create(&work.db);
 	dbtree_create(&work.db_ret);
 	CHECK(nng_aio_alloc(&work.aio, NULL, NULL) == 0);
@@ -61,12 +103,28 @@ check_event_completion(bool bridge, bool disconnect)
 	nng_aio_wait(work.aio);
 	receives = 0;
 	server_cb(&work);
-	if (disconnect) {
+	if (will != NO_WILL) {
+		nng_aio_wait(work.aio);
+		CHECK(work.state == END && conn_param_ref(cp) == 3);
+		// Check ownership at the handoff, before a callback can reuse the worker.
+		will_cp = cp;
+		encoding = will;
+		server_cb(&work);
+		will_cp = NULL;
+		encoding = NO_WILL;
+		CHECK(strcmp(conn_param_get_mount_point(cp), "mount") == 0);
+	}
+	if (disconnect && (will == NO_WILL || will == SEND_WILL)) {
 		// Before the fix, bridge delivery fatals in WAIT on ECONNSHUT.
 		// Both bridge and local disconnect events use completed-AIO WAIT.
 		nng_aio_wait(work.aio);
 		CHECK(work.state == WAIT && nng_aio_result(work.aio) == 0);
-		CHECK(receives == 0 && work.msg == msg && work.pub_packet != NULL);
+		CHECK(receives == 0 && work.msg != NULL && work.pub_packet != NULL);
+		CHECK(will == SEND_WILL || work.msg == msg);
+		if (will == SEND_WILL) {
+			CHECK(strcmp(work.pub_packet->var_header.publish.topic_name.body,
+			          "mount/t") == 0);
+		}
 		CHECK(work.pub_packet->fixed_header.retain == bridge);
 		server_cb(&work);
 	}
@@ -104,9 +162,12 @@ main(void)
 	nng_aio_free(work.aio);
 	dbhash_init_pipe_table();
 	dbhash_init_alias_table();
-	check_event_completion(true, true);
-	check_event_completion(false, true);
-	check_event_completion(false, false);
+	check_event_completion(true, true, NO_WILL);
+	check_event_completion(false, true, NO_WILL);
+	check_event_completion(false, false, NO_WILL);
+	check_event_completion(false, true, SEND_WILL);
+	check_event_completion(false, true, FAIL_WILL);
+	check_event_completion(false, true, TRUNCATE_WILL);
 	dbhash_destroy_alias_table();
 	dbhash_destroy_pipe_table();
 	nng_fini();
