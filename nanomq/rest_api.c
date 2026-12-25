@@ -17,6 +17,7 @@
 #include "nng/supplemental/nanolib/nmq_base64.h"
 #include "nng/supplemental/nanolib/cJSON.h"
 #include "nng/supplemental/nanolib/file.h"
+#include "nng/supplemental/nanolib/topics.h"
 
 #include "include/rest_api.h"
 #include "include/bridge.h"
@@ -4814,7 +4815,7 @@ convert_topic_qos(topics **list, size_t count)
 	nng_mqtt_topic_qos *topics = nng_mqtt_topic_qos_array_create(count);
 	for (size_t i = 0; i < count; i++) {
 		nng_mqtt_topic_qos_array_set(topics, i, list[i]->remote_topic,
-		    list[i]->qos, 1, list[i]->retain_as_published,
+		    list[i]->qos, list[i]->nolocal, list[i]->retain_as_published,
 		    list[i]->retain_handling);
 	}
 	return topics;
@@ -4924,6 +4925,59 @@ bridge_subscription_current(conf_bridge_node *node, nng_socket sock)
 	    ((nng_socket *) node->sock)->id == sock.id;
 }
 
+// Remove exact copies of a filter without disturbing overlapping rules.
+static void
+remove_bridge_subscriptions(
+    conf_bridge_node *node, const char *filter, size_t start)
+{
+	// Compact once, keeping the order of all other filters.
+	size_t kept = start;
+	for (size_t i = start; i < node->sub_count; i++) {
+		topics *rule = node->sub_list[i];
+		if (strcmp(filter, rule->remote_topic) == 0) {
+			free_bridge_topic(rule);
+			continue;
+		}
+		if (kept != i) {
+			node->sub_list[kept] = rule;
+		}
+		kept++;
+	}
+	cvector_set_size(node->sub_list, kept);
+	node->sub_count = kept;
+	if (node->sub_count == 0) {
+		cvector_free(node->sub_list);
+		node->sub_list = NULL;
+	}
+}
+
+// A SUBACK updates the first matching rule in place. This preserves the
+// order of overlapping filters and options not present in the REST payload.
+static void
+store_bridge_subscription(conf_bridge_node *node, topics *sub)
+{
+	for (size_t i = 0; i < node->sub_count; i++) {
+		topics *rule = node->sub_list[i];
+		if (strcmp(rule->remote_topic, sub->remote_topic) != 0) {
+			continue;
+		}
+		nng_strfree(rule->local_topic);
+		rule->local_topic         = sub->local_topic;
+		rule->local_topic_len     = sub->local_topic_len;
+		rule->local_skip_level    = sub->local_skip_level;
+		rule->local_save_level    = sub->local_save_level;
+		rule->qos                 = sub->qos;
+		rule->retain_as_published = sub->retain_as_published;
+		rule->retain_handling     = sub->retain_handling;
+		sub->local_topic          = NULL;
+		free_bridge_topic(sub);
+		remove_bridge_subscriptions(node, rule->remote_topic, i + 1);
+		return;
+	}
+	cvector_push_back(node->sub_list, sub);
+	node->sub_count++;
+}
+
 static http_msg
 post_mqtt_bridge_sub(http_msg *msg, const char *name)
 {
@@ -4985,9 +5039,12 @@ post_mqtt_bridge_sub(http_msg *msg, const char *name)
 			free_bridge_topic(tp);
 			continue;
 		}
+		tp->retain              = NO_RETAIN;
+		tp->nolocal             = true;
 		tp->qos                 = qos;
 		tp->retain_as_published = rap;
 		tp->retain_handling     = rh;
+		preprocess_topics(tp, true);
 		cvector_push_back(sub_topics, tp);
 		sub_count++;
 	}
@@ -5048,8 +5105,9 @@ post_mqtt_bridge_sub(http_msg *msg, const char *name)
 		if (!bridge_subscription_current(node, target)) {
 			rv = NNG_ECLOSED;
 		} else {
-			cvector_copy(sub_topics, node->sub_list);
-			node->sub_count += sub_count;
+			for (size_t i = 0; i < sub_count; i++) {
+				store_bridge_subscription(node, sub_topics[i]);
+			}
 			if (sub_props != NULL) {
 				free_sub_property(node->sub_properties);
 				node->sub_properties = sub_props;
@@ -5087,23 +5145,6 @@ out:
 	    status == NNG_HTTP_STATUS_NOT_FOUND ? status
 	                                        : NNG_HTTP_STATUS_BAD_REQUEST,
 	    (code == REQ_PARAM_ERROR ? code : REQ_PARAMS_JSON_FORMAT_ILLEGAL));
-}
-
-static void
-remove_bridge_subscription(conf_bridge_node *node, const char *topic)
-{
-	for (size_t i = 0; i < node->sub_count; i++) {
-		topics *sub = node->sub_list[i];
-		if (strcmp(topic, sub->remote_topic) == 0) {
-			cvector_erase(node->sub_list, i);
-			free_bridge_topic(sub);
-			if (--node->sub_count == 0) {
-				cvector_free(node->sub_list);
-				node->sub_list = NULL;
-			}
-			break;
-		}
-	}
 }
 
 static http_msg
@@ -5173,7 +5214,7 @@ post_mqtt_bridge_unsub(http_msg *msg, const char *name)
 			rv = NNG_ECLOSED;
 		} else {
 			for (size_t i = 0; i < unsub_count; i++) {
-				remove_bridge_subscription(node, unsub_topics[i]);
+				remove_bridge_subscriptions(node, unsub_topics[i], 0);
 			}
 		}
 		nng_mtx_unlock(node->mtx);

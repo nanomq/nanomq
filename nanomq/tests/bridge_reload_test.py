@@ -63,7 +63,7 @@ def current_topics(port):
     return [entry["remote_topic"] for entry in current]
 
 
-def subscriptions(port, peer, version):
+def subscriptions(port, peer, local, version):
     topics = ["one", "two"]
     sub = [{"remote_topic": t, "local_topic": "local/" + t, "qos": 1} for t in topics]
     unsub = [{"topic": t} for t in topics]
@@ -78,14 +78,47 @@ def subscriptions(port, peer, version):
         result(conn, status)
         assert current_topics(port) == expected
 
+    # Listen on both the remote and local names to catch a missing remap.
+    filters = b"\x00\x03one\x00\x00\x07local/#\x00"
+    local.sendall(bytes([0x82, 2 + len(filters)]) + b"\x00\x01" + filters)
+    assert packet(local, 0x90) == b"\x00\x01\x00\x00"
+
+    def check_mapping(target, source=b"one", retain=False):
+        body = len(source).to_bytes(2, "big") + source
+        body += (b"\x00" if version == 5 else b"") + b"test"
+        peer.sendall(bytes([0x30 | retain, len(body)]) + body)
+        received = packet(local, 0x31 if retain and version == 4 else 0x30)
+        assert received == len(target).to_bytes(2, "big") + target + b"test", received
+
     # A short, rejected or unrelated ACK must not commit a two-topic change.
     exchange("sub", 0x90, b"\x01", 400, [])
     exchange("sub", 0x90, b"\x01\x87" if version == 5 else b"\x01\x80", 400, [])
     exchange("sub", 0xB0, b"\x00\x00" if version == 5 else b"", 400, [])
     exchange("sub", 0x90, b"\x01\x01", 200, topics)
+    check_mapping(b"local/one", retain=True)
+    # A fresh local subscription must receive the retained, remapped message.
+    local.sendall(b"\x82\x0c\x00\x02\x00\x07local/#\x00")
+    assert packet(local, 0x31) == b"\x00\x09local/onetest"
+    assert packet(local, 0x90) == b"\x00\x02\x00"
+
+    # A rejected update leaves the old route intact. Repeating a successful
+    # update must not create another subscription for the same filter.
+    sub[0]["local_topic"] = "local/new"
+    exchange("sub", 0x90, b"\x01\x87" if version == 5 else b"\x01\x80", 400, topics)
+    check_mapping(b"local/one")
+    for _ in range(2):
+        exchange("sub", 0x90, b"\x01\x01", 200, topics)
+        check_mapping(b"local/new")
     if version == 5:
         exchange("unsub", 0xB0, b"\x00\x87", 400, topics)
+        check_mapping(b"local/new")
     exchange("unsub", 0xB0, b"\x00\x11" if version == 5 else b"", 200, [])
+    check_mapping(b"one")
+
+    sub[:] = [{"remote_topic": "one/#", "local_topic": "#", "qos": 1}]
+    exchange("sub", 0x90, b"\x01", 200, ["one/#"])
+    check_mapping(b"local/new", b"one/local/new")
+    check_mapping(b"one")  # A zero-level match cannot produce an empty topic.
 
 
 def connack(peer, clientid, version):
@@ -134,7 +167,7 @@ def check(folder, upstream, local, http_port, server, version):
     with upstream.accept()[0] as peer:
         connack(peer, b"updated", version)
         peer.sendall(forward(local, peer, 3, b"new"))
-        subscriptions(http_port, peer, version)
+        subscriptions(http_port, peer, local, version)
 
         # Replace the socket while REST is still waiting for its SUBACK.
         payload = {"data": {"subscription": [
