@@ -4775,24 +4775,22 @@ free_sub_property(conf_bridge_sub_properties *prop)
 }
 
 static void
+free_bridge_topic(topics *topic)
+{
+	nng_strfree(topic->remote_topic);
+	nng_strfree(topic->local_topic);
+	nng_strfree(topic->prefix);
+	nng_strfree(topic->suffix);
+	nng_free(topic, sizeof(*topic));
+}
+
+static void
 free_topic_list(topics **list, size_t count)
 {
-	if (list && count > 0) {
-		for (size_t i = 0; i < count; i++) {
-			if (list[i]->remote_topic) {
-				nng_free(list[i]->remote_topic, list[i]->remote_topic_len);
-				list[i]->remote_topic = NULL;
-			}
-			if (list[i]->local_topic) {
-				nng_free(list[i]->local_topic, list[i]->local_topic_len);
-				list[i]->local_topic = NULL;
-			}
-
-			nng_free(list[i], sizeof(topics));
-		}
-		cvector_free(list);
-		list = NULL;
+	for (size_t i = 0; i < count; i++) {
+		free_bridge_topic(list[i]);
 	}
+	cvector_free(list);
 }
 
 static void
@@ -4898,6 +4896,34 @@ bridge_properties_parse(cJSON *json_prop, bool include_identifier)
 	return prop_list;
 }
 
+// Reload replaces the socket in place. Keep its value while waiting for
+// the ACK so a reply from the old connection cannot change the new list.
+static conf_bridge_node *
+bridge_subscription_target(const char *name, nng_socket *sock, bool *v5)
+{
+	conf_bridge *bridge = &get_global_conf()->bridge;
+	for (size_t i = 0; i < bridge->count; i++) {
+		conf_bridge_node *node = bridge->nodes[i];
+		nng_mtx_lock(node->mtx);
+		if (node->enable && node->sock != NULL &&
+		    (name == NULL || (node->name && strcmp(node->name, name) == 0))) {
+			*sock = *(nng_socket *) node->sock;
+			*v5   = node->proto_ver == MQTT_PROTOCOL_VERSION_v5;
+			nng_mtx_unlock(node->mtx);
+			return node;
+		}
+		nng_mtx_unlock(node->mtx);
+	}
+	return NULL;
+}
+
+static bool
+bridge_subscription_current(conf_bridge_node *node, nng_socket sock)
+{
+	return node->enable && node->sock != NULL &&
+	    ((nng_socket *) node->sock)->id == sock.id;
+}
+
 static http_msg
 post_mqtt_bridge_sub(http_msg *msg, const char *name)
 {
@@ -4948,7 +4974,7 @@ post_mqtt_bridge_sub(http_msg *msg, const char *name)
 			tp->remote_topic     = nng_strdup(remote_topic);
 			tp->remote_topic_len = strlen(tp->remote_topic);
 		} else {
-			nng_free(tp, sizeof(topics));
+			free_bridge_topic(tp);
 			continue;
 		}
 		getStringValue(sub_item, item, "local_topic", local_topic, rv);
@@ -4956,7 +4982,7 @@ post_mqtt_bridge_sub(http_msg *msg, const char *name)
 			tp->local_topic     = nng_strdup(local_topic);
 			tp->local_topic_len = strlen(tp->local_topic);
 		} else {
-			nng_free(tp, sizeof(topics));
+			free_bridge_topic(tp);
 			continue;
 		}
 		tp->qos                 = qos;
@@ -5007,66 +5033,34 @@ post_mqtt_bridge_sub(http_msg *msg, const char *name)
 		sub_props->user_property_size = cvector_size(conf_ups);
 	}
 
-	conf *config = get_global_conf();
+	nng_socket        target;
+	bool              v5;
+	conf_bridge_node *node = bridge_subscription_target(name, &target, &v5);
+	if (node != NULL) {
+		property *props = v5 ? bridge_properties_parse(json_prop, true) : NULL;
+		nng_mqtt_topic_qos *list = convert_topic_qos(sub_topics, sub_count);
+		rv = bridge_subscribe(&target, node, list, sub_count, props);
+		nng_mqtt_topic_qos_array_free(list, sub_count);
+	}
 
-	rv = 0;
-	bool         found  = false;
-	conf_bridge *bridge = &config->bridge;
-	for (size_t i = 0; i < bridge->count; i++) {
-		conf_bridge_node *node = bridge->nodes[i];
-
+	if (node != NULL && rv == 0) {
 		nng_mtx_lock(node->mtx);
-		if (name != NULL &&
-		    (node->name == NULL || strcmp(node->name, name) != 0)) {
-			nng_mtx_unlock(node->mtx);
-			continue;
-		}
-		if (!node->enable) {
-			nng_mtx_unlock(node->mtx);
-			continue;
-		}
-		nng_mtx_unlock(node->mtx);
-
-		// Decode properties to nng_mqtt_property
-		property *prop_list = NULL;
-		if (node->proto_ver == MQTT_PROTOCOL_VERSION_v5) {
-			prop_list = bridge_properties_parse(json_prop, true);
-		}
-
-		found = true;
-
-		// convert sub_topics to nng_mqtt_topic_qos
-		nng_mqtt_topic_qos *topic_list = convert_topic_qos(sub_topics, sub_count);
-
-		// handle subscribe
-		rv = bridge_subscribe(node->sock, node, topic_list, sub_count, prop_list);
-
-		if (rv == 0) {
-			// Add to sub_list in node only when bridge_subscribe successfully
-			nng_mtx_lock(node->mtx);
-			if (sub_count > 0) {
-				// TODO handle repeated topics
-				cvector_copy(sub_topics, node->sub_list);
-				node->sub_count += sub_count;
-			}
+		if (!bridge_subscription_current(node, target)) {
+			rv = NNG_ECLOSED;
+		} else {
+			cvector_copy(sub_topics, node->sub_list);
+			node->sub_count += sub_count;
 			if (sub_props != NULL) {
 				free_sub_property(node->sub_properties);
 				node->sub_properties = sub_props;
 			}
-			nng_mtx_unlock(node->mtx);
 		}
-
-		nng_mqtt_topic_qos_array_free(topic_list, sub_count);
-		break;
+		nng_mtx_unlock(node->mtx);
 	}
 
-	if (!found || rv != 0) {
-		if (!found) {
-			log_error("bridge subscribe target not found: %s",
-			    name != NULL ? name : "(null)");
-			status = NNG_HTTP_STATUS_NOT_FOUND;
-		} else if (rv != 0)
-			status = NNG_HTTP_STATUS_BAD_REQUEST;
+	if (node == NULL || rv != 0) {
+		status = node == NULL ? NNG_HTTP_STATUS_NOT_FOUND
+		                      : NNG_HTTP_STATUS_BAD_REQUEST;
 		code   = REQ_PARAM_ERROR;
 		free_sub_property(sub_props);
 		free_topic_list(sub_topics, sub_count);
@@ -5093,6 +5087,23 @@ out:
 	    status == NNG_HTTP_STATUS_NOT_FOUND ? status
 	                                        : NNG_HTTP_STATUS_BAD_REQUEST,
 	    (code == REQ_PARAM_ERROR ? code : REQ_PARAMS_JSON_FORMAT_ILLEGAL));
+}
+
+static void
+remove_bridge_subscription(conf_bridge_node *node, const char *topic)
+{
+	for (size_t i = 0; i < node->sub_count; i++) {
+		topics *sub = node->sub_list[i];
+		if (strcmp(topic, sub->remote_topic) == 0) {
+			cvector_erase(node->sub_list, i);
+			free_bridge_topic(sub);
+			if (--node->sub_count == 0) {
+				cvector_free(node->sub_list);
+				node->sub_list = NULL;
+			}
+			break;
+		}
+	}
 }
 
 static http_msg
@@ -5146,79 +5157,32 @@ post_mqtt_bridge_unsub(http_msg *msg, const char *name)
 		goto out;
 	}
 
-	conf *config = get_global_conf();
-
-	rv = 0;
-	bool         found  = false;
-	conf_bridge *bridge = &config->bridge;
-	for (size_t i = 0; i < bridge->count; i++) {
-		conf_bridge_node *node = bridge->nodes[i];
-		nng_mtx_lock(node->mtx);
-		if (name != NULL &&
-		    (node->name == NULL || strcmp(node->name, name) != 0)) {
-			nng_mtx_unlock(node->mtx);
-			continue;
-		}
-		if (!node->enable) {
-			nng_mtx_unlock(node->mtx);
-			continue;
-		}
-		nng_mtx_unlock(node->mtx);
-
-		// Get properties
-		property *prop_list = NULL;
-		if (node->proto_ver == MQTT_PROTOCOL_VERSION_v5) {
-			if (cJSON_IsObject(json_prop)) {
-				prop_list = bridge_properties_parse(json_prop, false);
-			}
-		}
-
-		found = true;
-
-		// convert unsub_topics to nng_mqtt_topic
-		nng_mqtt_topic *topic_list = convert_topic(unsub_topics, unsub_count);
-
-		// handle unsubscribe
-		// TODO params: config, node, node->sock, topic_list, unsub_count, prop_list
-		rv = bridge_unsubscribe(node->sock, node, topic_list, unsub_count, prop_list);
-
-		nng_mqtt_topic_array_free(topic_list, unsub_count);
-
-		if (rv != 0) {
-			break;
-		}
-
-		nng_mtx_lock(node->mtx);
-		for (size_t i = 0; i < unsub_count; i++) {
-			char *unsub_topic = unsub_topics[i];
-			for (size_t j = 0; j < node->sub_count; j++) {
-				topics *sub_topic = node->sub_list[j];
-				if (strcmp(unsub_topic,
-				        sub_topic->remote_topic) == 0) {
-
-					cvector_erase(node->sub_list, j);
-					node->sub_count--;
-					nng_free(sub_topic->remote_topic,
-					    sub_topic->remote_topic_len);
-					nng_free(sub_topic->local_topic,
-					    sub_topic->local_topic_len);
-					nng_free(sub_topic, sizeof(topics));
-					break;
-				}
-			}
-		}
-		nng_mtx_unlock(node->mtx);
-		break;
+	nng_socket        target;
+	bool              v5;
+	conf_bridge_node *node = bridge_subscription_target(name, &target, &v5);
+	if (node != NULL) {
+		property *props = v5 ? bridge_properties_parse(json_prop, false) : NULL;
+		nng_mqtt_topic *list = convert_topic(unsub_topics, unsub_count);
+		rv = bridge_unsubscribe(&target, node, list, unsub_count, props);
+		nng_mqtt_topic_array_free(list, unsub_count);
 	}
 
+	if (node != NULL && rv == 0) {
+		nng_mtx_lock(node->mtx);
+		if (!bridge_subscription_current(node, target)) {
+			rv = NNG_ECLOSED;
+		} else {
+			for (size_t i = 0; i < unsub_count; i++) {
+				remove_bridge_subscription(node, unsub_topics[i]);
+			}
+		}
+		nng_mtx_unlock(node->mtx);
+	}
 	free_string_list(unsub_topics, unsub_count);
 
-	if (!found || rv != 0) {
-		if (!found)
-			status = NNG_HTTP_STATUS_NOT_FOUND;
-		else if (rv != 0)
-			status = NNG_HTTP_STATUS_BAD_REQUEST;
-
+	if (node == NULL || rv != 0) {
+		status = node == NULL ? NNG_HTTP_STATUS_NOT_FOUND
+		                      : NNG_HTTP_STATUS_BAD_REQUEST;
 		code   = REQ_PARAM_ERROR;
 		goto out;
 	}

@@ -419,7 +419,8 @@ send_callback(nng_mqtt_client *client, nng_msg *msg, void *obj)
 	uint8_t *code;
 	uint8_t  type;
 
-	if (nng_aio_result(aio) != 0 || msg == NULL) {
+	// A rejected subscription still returns the per-topic ACK.
+	if (msg == NULL) {
 		return;
 	}
 	type = nng_msg_get_type(msg);
@@ -1593,176 +1594,130 @@ bridge_client(nng_socket *sock, conf *config, conf_bridge_node *node)
 	return 0;
 }
 
-int
-bridge_subscribe(nng_socket *sock, conf_bridge_node *node,
-        nng_mqtt_topic_qos *topic_qos, size_t sub_count, property *properties)
+static int
+bridge_subscription_result(nng_msg *msg, int rv, bool subscribe, size_t expected)
 {
-	int rv = 0;
-	nng_msg *msg = NULL;
-	uint8_t *rc = NULL;
-	uint32_t rcsz;
-	nng_socket send_sock;
-	bridge_param *bridge_arg;
+	uint32_t count;
+	uint8_t *codes;
 
-	(void) sock;
-
-	if (sub_count < 1)
-		return -1;
-
-	for (size_t i = 0; i < sub_count; i++) {
-		log_info("Bridge client subscribed topic %.*s (qos %d).",
-		    topic_qos[i].topic.length, topic_qos[i].topic.buf, topic_qos[i].qos);
-	}
-	nng_mtx_lock(reload_lock);
-	bridge_arg = (bridge_param *)node->bridge_arg;
-	if (bridge_arg == NULL || bridge_arg->client == NULL ||
-	    bridge_arg->client->send_aio == NULL || bridge_arg->sock == NULL) {
-		nng_mtx_unlock(reload_lock);
-		return NNG_EINVAL;
-	}
-	send_sock = *bridge_arg->sock;
-	if (nng_aio_busy(bridge_arg->client->send_aio)) {
-		nng_mtx_unlock(reload_lock);
-		return NNG_EBUSY;
-	}
-	// create a SUBSCRIBE message
-	nng_msg *submsg;
-	if (nng_mqtt_msg_alloc(&submsg, 0) != 0) {
-		nng_mtx_unlock(reload_lock);
-		return NNG_ENOMEM;
-	}
-	nng_mqtt_msg_set_packet_type(submsg, NNG_MQTT_SUBSCRIBE);
-	nng_mqtt_msg_set_subscribe_topics(submsg, topic_qos, sub_count);
-	if (properties)
-		nng_mqtt_msg_set_subscribe_property(submsg, properties);
-
-	// Send message
-	nng_aio *aio;
-	if ((rv = nng_aio_alloc(&aio, NULL, NULL)) != 0) {
-		nng_msg_free(submsg);
-		nng_mtx_unlock(reload_lock);
+	if (rv == NNG_ECLOSED) {
 		return rv;
 	}
-	nng_aio_set_msg(aio, submsg);
+	if (msg == NULL || (rv != 0 && rv != NNG_EPROTO)) {
+		log_warn("Bridge subscription request failed: %s", nng_strerror(rv));
+		return -3;
+	}
+	if (nng_mqtt_msg_get_packet_type(msg) !=
+	    (subscribe ? NNG_MQTT_SUBACK : NNG_MQTT_UNSUBACK)) {
+		return NNG_EPROTO;
+	}
+	codes = subscribe ? nng_mqtt_msg_get_suback_return_codes(msg, &count)
+	                  : nng_mqtt_msg_get_unsuback_return_codes(msg, &count);
+	if (count != expected || (count != 0 && codes == NULL)) {
+		return NNG_EPROTO;
+	}
+	for (uint32_t i = 0; i < count; i++) {
+		bool accepted = subscribe ? codes[i] <= GRANTED_QOS_2
+		                          : codes[i] == 0 || codes[i] == NO_SUBSCRIPTION_EXISTED;
+		if (!accepted) {
+			log_warn("Bridge %s rejected topic %u with code %u",
+			    subscribe ? "SUBACK" : "UNSUBACK", i, codes[i]);
+			return -2;
+		}
+	}
+	return rv;
+}
+
+// Dynamic SUB/UNSUB requires a live connection even when SQLite can
+// cache publishes. Hold the same lock as the pipe callbacks through send.
+static int
+bridge_subscription(nng_socket *sock, conf_bridge_node *node,
+    nng_mqtt_topic_qos *sub, nng_mqtt_topic *unsub, size_t count,
+    property *properties)
+{
+	nng_ctx  ctx;
+	nng_msg *msg = NULL;
+	nng_aio *aio = NULL;
+	size_t   expected;
+	int      rv;
+
+	if (count == 0 || count > UINT32_MAX || (sub == NULL && unsub == NULL)) {
+		property_free(properties);
+		return -1;
+	}
+
+	nng_mtx_lock(node->mtx);
+	nng_mtx_lock(reload_lock);
+	bridge_param *param = node->bridge_arg;
+	if (param == NULL || param->client == NULL ||
+	    param->client->send_aio == NULL || param->sock == NULL ||
+	    nng_atomic_get_bool(param->reloading) ||
+	    (sock != NULL && sock->id != param->sock->id)) {
+		rv = NNG_EINVAL;
+		goto out;
+	}
+	if (node->connected == NULL || !nng_atomic_get_bool(node->connected)) {
+		rv = NNG_ECLOSED;
+		goto out;
+	}
+	if (nng_aio_busy(param->client->send_aio)) {
+		rv = NNG_EBUSY;
+		goto out;
+	}
+	if ((rv = nng_mqtt_msg_alloc(&msg, 0)) != 0 ||
+	    (rv = nng_aio_alloc(&aio, NULL, NULL)) != 0 ||
+	    (rv = nng_ctx_open(&ctx, *param->sock)) != 0) {
+		goto out;
+	}
+
+	// MQTT 3.1.1 UNSUBACK has no per-topic reason codes.
+	expected = sub != NULL || node->proto_ver == MQTT_PROTOCOL_VERSION_v5
+	    ? count : 0;
+	if (sub != NULL) {
+		nng_mqtt_msg_set_packet_type(msg, NNG_MQTT_SUBSCRIBE);
+		nng_mqtt_msg_set_subscribe_topics(msg, sub, count);
+		nng_mqtt_msg_set_subscribe_property(msg, properties);
+	} else {
+		nng_mqtt_msg_set_packet_type(msg, NNG_MQTT_UNSUBSCRIBE);
+		nng_mqtt_msg_set_unsubscribe_topics(msg, unsub, count);
+		nng_mqtt_msg_set_unsubscribe_property(msg, properties);
+	}
+	nng_aio_set_msg(aio, msg);
 	nng_aio_set_timeout(aio, 5000);
-	nng_send_aio(send_sock, aio);
+	// TCP can disconnect before the bridge is notified. Closing this
+	// context removes a still-queued request without disturbing publishes.
+	// The socket owns the ACK wait for a request already sent.
+	nng_ctx_send(ctx, aio);
+	nng_ctx_close(ctx);
+
+out:
 	nng_mtx_unlock(reload_lock);
-
-	// Hold to get suback without blocking bridge reload.
-	nng_aio_wait(aio);
-
-	rv = nng_aio_result(aio);
-	if (rv != 0 || (msg = nng_aio_get_msg(aio)) == NULL) {
-		// Connection lost
-		log_warn("Can't get suback: %s (%d). Maybe connection of bridge was closed.",
-		    nng_strerror(rv), rv);
-		rv = -3;
-		goto done;
+	nng_mtx_unlock(node->mtx);
+	if (rv != 0) {
+		property_free(properties);
+	} else {
+		nng_aio_wait(aio);
+		msg = nng_aio_get_msg(aio);
+		rv = bridge_subscription_result(
+		    msg, nng_aio_result(aio), sub != NULL, expected);
 	}
-
-	if (nng_mqtt_msg_get_packet_type(msg) != NNG_MQTT_SUBACK) {
-		log_warn("Unknown error in handle bridge subscribe");
-		goto done;
-	}
-	rc = nng_mqtt_msg_get_suback_return_codes(msg, &rcsz);
-	for (int i=0; i<rcsz; ++i) {
-		log_info("SUBACK reason code %d", rc[i]);
-		if (rc[i] == 0x80)
-			rv = -2;
-	}
-
-done:
 	nng_aio_free(aio);
-	if (msg)
-		nng_msg_free(msg);
-
+	nng_msg_free(msg);
 	return rv;
 }
 
 int
-bridge_unsubscribe(nng_socket *sock, conf_bridge_node *node,
-        nng_mqtt_topic *topics, size_t unsub_count, property *properties)
+bridge_subscribe(nng_socket *sock, conf_bridge_node *node,
+    nng_mqtt_topic_qos *topics, size_t count, property *properties)
 {
-	int rv = 0;
-	nng_msg *msg = NULL;
-	uint8_t *rc = NULL;
-	uint32_t rcsz;
-	nng_socket send_sock;
-	bridge_param *bridge_arg;
+	return bridge_subscription(sock, node, topics, NULL, count, properties);
+}
 
-	(void) sock;
-
-	if (unsub_count < 1)
-		return -1;
-
-	for (size_t i = 0; i < unsub_count; i++) {
-		log_info("Bridge client unsubscribed topic %.*s.",
-		    topics[i].length, topics[i].buf);
-	}
-	nng_mtx_lock(reload_lock);
-	bridge_arg = (bridge_param *)node->bridge_arg;
-	if (bridge_arg == NULL || bridge_arg->client == NULL ||
-	    bridge_arg->client->send_aio == NULL || bridge_arg->sock == NULL) {
-		nng_mtx_unlock(reload_lock);
-		return NNG_EINVAL;
-	}
-	send_sock = *bridge_arg->sock;
-	if (nng_aio_busy(bridge_arg->client->send_aio)) {
-		nng_mtx_unlock(reload_lock);
-		return NNG_EBUSY;
-	}
-	// create a UNSUBSCRIBE message
-	nng_msg *unsubmsg;
-	if (nng_mqtt_msg_alloc(&unsubmsg, 0) != 0) {
-		nng_mtx_unlock(reload_lock);
-		return NNG_ENOMEM;
-	}
-	nng_mqtt_msg_set_packet_type(unsubmsg, NNG_MQTT_UNSUBSCRIBE);
-	nng_mqtt_msg_set_unsubscribe_topics(unsubmsg, topics, unsub_count);
-	if (properties)
-		nng_mqtt_msg_set_unsubscribe_property(unsubmsg, properties);
-
-	// Send message
-	nng_aio *aio;
-	if ((rv = nng_aio_alloc(&aio, NULL, NULL)) != 0) {
-		nng_msg_free(unsubmsg);
-		nng_mtx_unlock(reload_lock);
-		return rv;
-	}
-	nng_aio_set_msg(aio, unsubmsg);
-	nng_aio_set_timeout(aio, 5000);
-	nng_send_aio(send_sock, aio);
-	nng_mtx_unlock(reload_lock);
-
-	// Hold to get unsuback without blocking bridge reload.
-	nng_aio_wait(aio);
-
-	rv = nng_aio_result(aio);
-	if (rv != 0 || (msg = nng_aio_get_msg(aio)) == NULL) {
-		// Connection lost
-		log_warn("Can't get unsuback: %s (%d). Maybe connection of bridge was closed.",
-		    nng_strerror(rv), rv);
-		rv = -3;
-		goto done;
-	}
-
-	if (nng_mqtt_msg_get_packet_type(msg) != NNG_MQTT_UNSUBACK) {
-		log_warn("Unknown error in handle bridge unsubscribe");
-		goto done;
-	}
-	rc = nng_mqtt_msg_get_unsuback_return_codes(msg, &rcsz);
-	for (int i=0; i<rcsz; ++i) {
-		log_info("SUBACK reason code %d", rc[i]);
-		if (rc[i] == 0x80)
-			rv = -2;
-	}
-
-done:
-	nng_aio_free(aio);
-	if (msg)
-		nng_msg_free(msg);
-
-	return rv;
+int
+bridge_unsubscribe(nng_socket *sock, conf_bridge_node *node,
+    nng_mqtt_topic *topics, size_t count, property *properties)
+{
+	return bridge_subscription(sock, node, NULL, topics, count, properties);
 }
 
 // The SDK stores both the node and &node->sqlite. Bind them only after

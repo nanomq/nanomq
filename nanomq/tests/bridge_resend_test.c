@@ -75,6 +75,21 @@ __wrap_nng_send_aio(nng_socket sock, nng_aio *aio)
 }
 
 static void
+check_offline_subscriptions(conf_bridge_node *node)
+{
+	nng_mqtt_topic_qos sub = {
+		.topic = { .buf = (uint8_t *) "test", .length = 4 }, .qos = 1
+	};
+	nng_socket stale = *(nng_socket *) node->sock;
+	stale.id++;
+	CHECK(bridge_subscribe(&stale, node, &sub, 1, NULL) == NNG_EINVAL);
+	CHECK(bridge_unsubscribe(&stale, node, &sub.topic, 1, NULL) == NNG_EINVAL);
+	CHECK(bridge_subscribe(node->sock, node, &sub, 1, NULL) == NNG_ECLOSED);
+	CHECK(bridge_unsubscribe(node->sock, node, &sub.topic, 1, NULL) == NNG_ECLOSED);
+	CHECK(pending == node->resend_aio && sends == 1);
+}
+
+static void
 complete_send(nng_msg *expected, int result)
 {
 	nng_aio *aio = pending;
@@ -157,9 +172,15 @@ check_reconnect(const char *name, bool connect_first, int completion)
 	complete_worker(node.bridge_aio[node.bridge_aio_count - 1]);
 	CHECK(sends == 1 && nng_lmq_len(node.ctx_msgs) == 3);
 
+	// No real pipe exists, even before the disconnect callback runs.
+	check_offline_subscriptions(&node);
+	on_disconnect(first, NNG_PIPE_EV_REM_POST, disconnect_arg);
+	// Offline takes precedence over a still-busy automatic subscription.
+	CHECK(nng_aio_begin(param->client->send_aio));
+	check_offline_subscriptions(&node);
+	nng_aio_finish_sync(param->client->send_aio, NNG_ECLOSED);
 	// Two orders of the same link transition. Both must deliver the next
 	// item autonomously, without a new publication or another CONNACK.
-	on_disconnect(first, NNG_PIPE_EV_REM_POST, disconnect_arg);
 	if (connect_first) {
 		on_connect(second, NNG_PIPE_EV_ADD_POST, connect_arg);
 		CHECK(sends == 1);
