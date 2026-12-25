@@ -180,6 +180,35 @@ def check(folder, upstream, local, http_port, server, version):
         connack(peer, b"next-client", version)
         peer.sendall(forward(local, peer, 4, b"new"))
         assert current_topics(http_port) == []
+        if version == 4:
+            return
+
+        one = {"remote_topic": "one", "local_topic": "local/one", "qos": 1}
+        two = {"remote_topic": "two", "local_topic": "local/two", "qos": 1}
+        put(http_port, {**replacement, "backoff_max": "1s",
+                        "subscription": [{**one, "nolocal": False}]}, 200)
+    with upstream.accept()[0] as peer:
+        connack(peer, b"updated", version)
+        initial = packet(peer, 0x82)
+        assert initial[2:] == b"\x00\x00\x03one\x01", initial
+        peer.sendall(b"\x90\x04" + initial[:2] + b"\x00\x01")
+        peer.sendall(forward(local, peer, 5, b"new"))
+
+        props = {"user_properties": [{"key": "k", "value": "v"}]}
+        data = {"subscription": [one, two], "sub_properties": props}
+        pending = request(http_port, "POST", "sub/local", {"data": data})
+        update = packet(peer, 0x82)
+        peer.sendall(b"\x90\x05" + update[:2] + b"\x00\x01\x01")
+        result(pending, 200)
+    with upstream.accept()[0] as peer:
+        connack(peer, b"updated", version)
+        replay = packet(peer, 0x82)
+        # Only the new filter uses No Local. Neither SUB includes an identifier.
+        expected = b"\x07\x26\x00\x01k\x00\x01v\x00\x03one\x09\x00\x03two\x0d"
+        assert update[2:] == replay[2:] == expected, (update, replay)
+        peer.sendall(b"\x90\x05" + replay[:2] + b"\x00\x01\x01")
+        config = result(request(http_port, "GET", "local"), 200)
+        assert config["data"]["bridge"]["nodes"][0]["sub_properties"] == props
 
 
 def main(binary, version):

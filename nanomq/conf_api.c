@@ -337,8 +337,10 @@ get_bridge_sub_properties(conf_bridge_node *node)
 	    node->sub_properties) {
 		conf_bridge_sub_properties *sub_prop = node->sub_properties;
 		cJSON *sub_prop_obj                  = cJSON_CreateObject();
-		cJSON_AddNumberToObject(
-		    sub_prop_obj, "identifier", sub_prop->identifier);
+		if (sub_prop->identifier != UINT32_MAX) {
+			cJSON_AddNumberToObject(
+			    sub_prop_obj, "identifier", sub_prop->identifier);
+		}
 
 		if (sub_prop->user_property_size) {
 			cJSON *user_properties =
