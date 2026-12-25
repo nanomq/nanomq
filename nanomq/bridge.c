@@ -266,118 +266,99 @@ create_disconnect_msg()
 	return msg;
 }
 
-// only deal with PUBLISH msg from bridging channel.
+// Only the resulting string may outlive the locked subscription list.
+static char *
+bridge_local_topic(const topics *rule, mqtt_string *topic)
+{
+	char *mapped = NULL;
+	if (rule->local_topic_len != 0) {
+		mapped = generate_repub_topic(rule, topic->body, true);
+	}
+	size_t pre  = rule->prefix_len;
+	size_t post = rule->suffix_len;
+	if (pre == 0 && post == 0) {
+		return mapped;
+	}
+
+	const char *body = mapped ? mapped : topic->body;
+	size_t      len  = mapped ? strlen(mapped) : topic->len;
+	char       *full = NULL;
+	if (len <= UINT16_MAX && pre <= UINT16_MAX - len &&
+	    post <= UINT16_MAX - len - pre &&
+	    (full = nng_alloc(pre + len + post + 1)) != NULL) {
+		if (pre) memcpy(full, rule->prefix, pre);
+		memcpy(full + pre, body, len);
+		if (post) memcpy(full + pre + len, rule->suffix, post);
+		full[pre + len + post] = '\0';
+	}
+	nng_strfree(mapped);
+	return full;
+}
+
 void
 bridge_downward_msg_coding(nano_work *work)
 {
-	int               rv     = 0;
-	char             *topic_body;
-	reason_code       result = NNG_MQTT_SUCCESS;
-	conf_bridge_node *node   = work->node;
-	mqtt_string      *topic;
+	conf_bridge_node *node = work->node;
+	char             *mapped = NULL;
 
-	work->pub_packet = (struct pub_packet_struct *) nng_zalloc(
-	    sizeof(struct pub_packet_struct));
+	work->pub_packet = nng_zalloc(sizeof(*work->pub_packet));
 	work->pid       = nng_msg_get_pipe(work->msg);
 	work->cparam    = nng_msg_get_conn_param(work->msg);
 	work->proto_ver = conn_param_get_protover(work->cparam);
 	work->flag      = nng_msg_cmd_type(work->msg);
 
-	result = decode_pub_message(work, work->proto_ver);
-	topic_body = work->pub_packet->var_header.publish.topic_name.body;
-	if (NNG_MQTT_SUCCESS != result) {
+	if (decode_pub_message(work, work->proto_ver) != NNG_MQTT_SUCCESS) {
 		log_warn("decode message failed.");
 		return;
 	}
-	if (topic_body == NULL) {
-		log_info("NULL topic found! Topic remaping is not \
-				  compatible with Topic alias!");
+	mqtt_string *topic = &work->pub_packet->var_header.publish.topic_name;
+	if (topic->body == NULL || node == NULL) {
 		return;
 	}
-	topic = nng_zalloc(sizeof(*topic));
-	if (topic == NULL || node == NULL) {
-		log_error("Mem error!");
-		return;
-	}
-	topic->body = topic_body;
-	topic->len  = work->pub_packet->var_header.publish.topic_name.len;
+
+	nng_mtx_lock(node->mtx);
 	for (size_t i = 0; i < node->sub_count; i++) {
-		if (node->sub_list[i]->remote_topic == NULL) {
+		const topics *rule = node->sub_list[i];
+		const char *filter = rule->remote_topic;
+		// Literal misses need no wildcard parsing or temporary buffers.
+		if (filter == NULL || (strcmp(filter, topic->body) != 0 &&
+		        (strpbrk(filter, "+#") == NULL ||
+		            !topic_filter(filter, topic->body)))) {
 			continue;
 		}
-		if (topic_filter(
-		        node->sub_list[i]->remote_topic, topic->body)) {
-			topics *sub_topic = node->sub_list[i];
-			if (sub_topic->local_topic_len != 0) {
-				char *new_topic = generate_repub_topic(
-				    sub_topic, topic->body, true);
-				if (new_topic == NULL) {
-					log_warn("Process local_topic failed! "
-					         "Stay with original.");
-				} else {
-					topic->body = new_topic;
-					topic->len  = strlen(new_topic);
-					rv = NNG_STAT_STRING; // mark it for free
-				}
-			}
-			/* check prefix/suffix */
-			if (sub_topic->prefix != NULL) {
-				char *tmp = topic->body;
-				topic->body =
-				    nng_strnins(topic->body, sub_topic->prefix,
-				        topic->len, sub_topic->prefix_len);
-				topic->len = strlen(topic->body);
-				if (rv == NNG_STAT_STRING)
-					nng_free(tmp, strlen(tmp));
-				rv = NNG_STAT_STRING; // mark it for free
-			}
-			if (node->sub_list[i]->suffix != NULL) {
-				char *tmp = topic->body;
-				topic->body =
-				    nng_strncat(topic->body, sub_topic->suffix,
-				        topic->len, sub_topic->suffix_len);
-				topic->len = strlen(topic->body);
-				if (rv == NNG_STAT_STRING)
-					nng_free(tmp, strlen(tmp));
-				rv = NNG_STAT_STRING; // mark it for free
-			}
-			work->pub_packet->fixed_header.retain =
-			    sub_topic->retain == NO_RETAIN
-			    ? work->pub_packet->fixed_header.retain
-			    : sub_topic->retain;
-			/* release old topic area */
-			if (rv != 0) {
-				uint32_t plen;
-				uint8_t *payload;
-				nng_strfree(work->pub_packet->var_header
-				        .publish.topic_name.body);
-				work->pub_packet->var_header.publish.topic_name
-				    .body = topic->body;
-				work->pub_packet->var_header.publish.topic_name
-				    .len = topic->len;
-				// due to is_copied design
-				// have to copy publish payload as well
-				payload = nng_mqtt_msg_get_publish_payload(
-				    work->msg, &plen);
-				// encode msg to replace the old one.
-				nng_mqtt_msg_set_publish_topic(
-				    work->msg, topic->body);
-				nng_mqtt_msg_set_publish_topic_len(
-				    work->msg, topic->len);
-				nng_mqtt_msg_set_publish_payload(
-				    work->msg, payload, plen);
-				if (work->proto_ver == MQTT_PROTOCOL_VERSION_v311) {
-					nng_mqtt_msg_encode(work->msg);
-				} else if (work->proto_ver == MQTT_PROTOCOL_VERSION_v5) {
-					nng_mqttv5_msg_encode(work->msg);
-				}
-				nng_mqtt_msg_free_publish_buf(work->msg);
-			}
-			nng_free(topic, sizeof(topic));
-			return;
+		mapped = bridge_local_topic(rule, topic);
+		if (rule->retain != NO_RETAIN) {
+			work->pub_packet->fixed_header.retain = rule->retain;
 		}
+		break;
 	}
-	nng_free(topic, sizeof(topic));
+	nng_mtx_unlock(node->mtx);
+
+	if (mapped == NULL) {
+		return;
+	}
+	// A trailing # can match zero levels. Keep the original topic then.
+	size_t len = strlen(mapped);
+	if (len == 0 || len > UINT16_MAX) {
+		nng_strfree(mapped);
+		return;
+	}
+	nng_strfree(topic->body);
+	topic->body = mapped;
+	topic->len  = len;
+
+	// The encoder needs its own copy of both the topic and the payload.
+	uint32_t plen;
+	uint8_t *payload = nng_mqtt_msg_get_publish_payload(work->msg, &plen);
+	nng_mqtt_msg_set_publish_topic(work->msg, mapped);
+	nng_mqtt_msg_set_publish_topic_len(work->msg, topic->len);
+	nng_mqtt_msg_set_publish_payload(work->msg, payload, plen);
+	if (work->proto_ver == MQTT_PROTOCOL_VERSION_v311) {
+		nng_mqtt_msg_encode(work->msg);
+	} else if (work->proto_ver == MQTT_PROTOCOL_VERSION_v5) {
+		nng_mqttv5_msg_encode(work->msg);
+	}
+	nng_mqtt_msg_free_publish_buf(work->msg);
 }
 
 nng_msg *
