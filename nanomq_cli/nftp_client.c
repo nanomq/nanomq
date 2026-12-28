@@ -19,6 +19,7 @@
 #include <nng/nng.h>
 #include <nng/supplemental/util/options.h>
 #include <nng/supplemental/util/platform.h>
+#include "nftp-codec/src/nftp.h"
 
 #define MQTTV5 "aaaaaaaaa"
 
@@ -43,12 +44,6 @@
 #define FURL "mqtt-tcp://127.0.0.1:1883"
 #define FSENDERCLIENTID "file-123-sender"
 #define FRECVERCLIENTID "file-123-recver"
-
-#define NFTP_TYPE_HELLO 0x01
-#define NFTP_TYPE_ACK 0x02
-#define NFTP_TYPE_FILE 0x03
-#define NFTP_TYPE_END 0x04
-#define NFTP_TYPE_GIVEME 0x05
 
 static char *fname_curr = NULL;
 static int   flen_curr  = 0;
@@ -429,7 +424,7 @@ client_parse_opts(int argc, char **argv, nftp_opts *n_opts, int client_type)
 }
 
 int
-nftp_client(const int argc, const char **argv, int client_type)
+nftp_client(int argc, char **argv, int client_type)
 {
 	nng_socket sock;
 	nng_dialer dailer;
@@ -639,7 +634,7 @@ exit:
 }
 
 int
-nftp_start(const int argc, const char **argv)
+nftp_start(int argc, char **argv)
 {
 	if (argc < 3) {
 		print_help(0);
