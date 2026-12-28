@@ -907,7 +907,7 @@ create_client(nng_socket *sock, nng_socket psock, struct work **works,
 	nng_mqtt_set_disconnect_cb(*sock, disconnect_cb, conn_msg);
 
 	nng_dialer_start(dialer, NNG_FLAG_NONBLOCK);
-	if (param->nng_opts->topic_count > 0) {
+	if (param->nng_opts->type != SUB0 && param->nng_opts->topic_count > 0) {
 		nng_mqtt_topic_qos *topics_qos =
 		    nng_mqtt_topic_qos_array_create(param->nng_opts->topic_count);
 		if (topics_qos == NULL) {
