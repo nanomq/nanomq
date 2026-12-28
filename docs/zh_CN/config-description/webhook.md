@@ -2,6 +2,21 @@
 
 NanoMQ 提供了可拓展的事件驱动型 WebHook 功能，用户可通过规则配置 WebHook 的触发事件或消息主题。借助 WebHook，您可以轻松将 NanoMQ 与其他服务集成，构建复杂的事件驱动架构。
 
+## 通过 Unix 域套接字发送 WebHook
+
+先启动接收服务。`uds_url` 指定接收服务的套接字文件，`url` 决定 HTTP Host、请求路径和查询参数。下例发送 `POST /events?source=broker`。仅支持明文 HTTP，也可使用 `url = "/events"`，此时 Host 为 `localhost`。省略 `url` 时请求路径为 `/`。
+
+```hcl
+webhook {
+    uds_url = "/tmp/nanomq-uds/events.sock"
+    url = "http://localhost/events?source=broker"
+    headers.content-type = "application/json"
+    body.encoding = plain
+    pool_size = 1
+    events = [{ event = "on_message_publish", topic = "local/events" }]
+}
+```
+
 ## **配置示例**
 
 ```hcl

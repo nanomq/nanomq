@@ -2,6 +2,26 @@
 
 本节将介绍如何配置 HTTP 服务器，包括服务器端口、连接限制、认证类型以及 JWT 认证。
 
+## 通过 Unix 域套接字访问 REST
+
+`uds_url` 取代本 HTTP 服务的 IP 和端口。地址或权限无效时，NanoMQ 会关闭该 HTTP 监听器，不会回退到 TCP。也可以同时设置 `NANOMQ_HTTP_SERVER_ENABLE=true` 和 `NANOMQ_HTTP_SERVER_UDS_URL`。权限规则见 [MQTT 监听器](./listener.md)。
+
+```hcl
+http_server {
+    uds_url = "/tmp/nanomq-uds/rest.sock"
+    permissions = "0600"
+    auth_type = "basic"
+    username = "admin"
+    password = "change-me"
+}
+```
+
+在另一个终端访问 API。将命令中的示例密码换成实际值。
+
+```sh
+curl --unix-socket /tmp/nanomq-uds/rest.sock -u admin:change-me http://localhost/api/v4/clients
+```
+
 ## 配置示例
 
 ```hcl

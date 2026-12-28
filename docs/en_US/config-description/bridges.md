@@ -5,6 +5,19 @@ Bridging is a way to connect multiple MQTT brokers. Unlike swarms, topic trees, 
 - Forward the message to the bridge node according to the rules;
 - Subscribe to the topic from the bridge node, and forward the message to this node/group after collecting the message.
 
+## MQTT bridge over a Unix domain socket
+
+Use `mqtt-uds://` for a standard MQTT bridge to another local broker's [MQTT listener](./listener.md). Keep the existing MQTT version and topic mappings. TCP options do not apply. This mode does not support TLS or hybrid bridging.
+
+```hcl
+bridges.mqtt.local {
+    server = "mqtt-uds:///tmp/nanomq-uds/upstream.sock"
+    proto_ver = 5
+    clientid = "local-bridge"
+    forwards = [{ local_topic = "local/events", remote_topic = "events", qos = 1 }]
+}
+```
+
 ## MQTT over TCP Bridge
 
 In NanoMQ, the MQTT over TCP Bridge configuration is used to specify settings for the MQTT Bridge that uses TCP as its transport protocol. This allows NanoMQ to communicate with remote MQTT servers and exchange MQTT messages with them.

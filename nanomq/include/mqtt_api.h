@@ -12,6 +12,9 @@
 
 int nano_listen(nng_socket sid, const char *addr, nng_listener *lp, int flags,
     conf *conf, const char *mount_point);
+int nano_uds_prepare_path(const char *path);
+int nano_listen_uds(nng_socket sid, const char *addr, conf *config,
+    const char *mount_point, int permissions);
 int init_listener_tls(nng_listener l, conf_tls *tls);
 
 /* Both adapters consume src on every return and clear *dest on failure. */

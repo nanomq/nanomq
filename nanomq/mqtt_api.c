@@ -7,6 +7,9 @@
 // found online at https://opensource.org/licenses/MIT.
 //
 #include <string.h>
+#if defined(NANO_PLATFORM_POSIX) && !defined(__ZEPHYR__)
+#include <sys/un.h>
+#endif
 #ifdef NANO_PLATFORM_WINDOWS
 #include <winsock.h>
 #else
@@ -19,43 +22,92 @@
 #include "nng/protocol/mqtt/mqtt_parser.h"
 #include "nng/supplemental/nanolib/file.h"
 #include "nng/supplemental/nanolib/log.h"
-#include "nng/nng.h"
 
 #if defined(SUPP_SYSLOG)
 #include <syslog.h>
 #endif
 
-/**
- * @brief create listener for MQTT
- * and start listen
- *
- * @param sid
- * @param addr
- * @param lp
- * @param flags
- * @return int
- */
+int
+nano_uds_prepare_path(const char *path)
+{
+#if defined(NANO_PLATFORM_POSIX) && !defined(__ZEPHYR__)
+	size_t len = path != NULL ? strlen(path) : 0;
+	if (len < 2 || len >= sizeof(((struct sockaddr_un *) 0)->sun_path) ||
+	    path[0] != '/' || path[len - 1] == '/' || strpbrk(path, "?#") != NULL) {
+		return NNG_EADDRINVAL;
+	}
+	return nng_make_parent_dirs(path);
+#else
+	(void) path;
+	return NNG_ENOTSUP;
+#endif
+}
+
+static int
+listen_impl(nng_socket sid, const char *addr, nng_listener *lp, int flags,
+    conf *config, const char *mount_point, int permissions)
+{
+	int          rv;
+	nng_listener l;
+	if ((rv = nng_listener_create(&l, sid, addr)) != 0) {
+		return rv;
+	}
+	// The inproc listener has no MQTT-specific options.
+	rv = nng_listener_set(l, NANO_CONF, config, sizeof(conf));
+	if (rv != 0 && (rv != NNG_ENOTSUP || permissions >= 0)) {
+		goto fail;
+	}
+	if (mount_point != NULL &&
+	    (rv = nng_listener_set(l, NANO_MOUNT_POINT, mount_point, 0)) != 0) {
+		goto fail;
+	}
+	if (permissions >= 0 &&
+	    (rv = nng_listener_set_int(l, NNG_OPT_IPC_PERMISSIONS, permissions)) != 0) {
+		goto fail;
+	}
+	if ((rv = nng_listener_start(l, flags)) != 0) {
+		goto fail;
+	}
+	if (lp != NULL) {
+		*lp = l;
+	}
+	return 0;
+
+fail:
+	nng_listener_close(l);
+	return rv;
+}
+
+int
+nano_listen_uds(nng_socket sid, const char *addr, conf *config,
+    const char *mount_point, int permissions)
+{
+	const char prefix[] = BROKER_NMQ_UDS_URL_PREFIX "://";
+	int        rv;
+	if (addr == NULL || permissions < 0 || permissions > 0777 ||
+	    strncmp(addr, prefix, sizeof(prefix) - 1) != 0) {
+		return NNG_EADDRINVAL;
+	}
+	if ((rv = nano_uds_prepare_path(addr + sizeof(prefix) - 1)) != 0) {
+		return rv;
+	}
+	rv = listen_impl(sid, addr, NULL, 0, config, mount_point, permissions);
+	if (rv == 0) {
+		log_warn("Serving MQTT UDS on %s", addr);
+	}
+	return rv;
+}
+
 int
 nano_listen(nng_socket sid, const char *addr, nng_listener *lp, int flags,
     conf *config, const char *mount_point)
 {
-	int          rv;
-	nng_listener l;
-
-	nng_listener_create(&l, sid, addr);
-	nng_listener_set(l, NANO_CONF, config, sizeof(conf));
-	nng_listener_set(l, NANO_MOUNT_POINT, mount_point, 0);
-	if ((rv = nng_listener_start(l, 0)) != 0) {
-		nng_listener_close(l);
-		return (rv);
+	// UDS listeners require the path and permission checks above.
+	if (addr == NULL || strncmp(addr, BROKER_NMQ_UDS_URL_PREFIX "://",
+	        sizeof(BROKER_NMQ_UDS_URL_PREFIX "://") - 1) == 0) {
+		return NNG_EADDRINVAL;
 	}
-
-	if (lp != NULL) {
-		nng_listener lid;
-		lid.id = nng_listener_id(l);
-		*lp    = lid;
-	}
-	return (rv);
+	return listen_impl(sid, addr, lp, flags, config, mount_point, -1);
 }
 
 int
@@ -346,7 +398,7 @@ nano_pipe_get_local_address(nng_pipe p)
 	char         *res;
 
 	rv = nng_pipe_get_addr(p, NNG_OPT_LOCADDR, &addr);
-	if (rv != 0)
+	if (rv != 0 || addr.s_family != NNG_AF_INET)
 		return NULL;
 
 	arr = (uint8_t *)&addr.s_in.sa_addr;
@@ -367,7 +419,7 @@ nano_pipe_get_local_address6(nng_pipe p)
 	uint8_t      *res;
 
 	rv = nng_pipe_get_addr(p, NNG_OPT_LOCADDR, &addr);
-	if (rv != 0)
+	if (rv != 0 || addr.s_family != NNG_AF_INET6)
 		return NULL;
 
 	arr = (uint8_t *) &addr.s_in6.sa_addr;

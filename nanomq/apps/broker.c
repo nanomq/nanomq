@@ -1466,12 +1466,26 @@ broker(conf *nanomq_conf)
 		}
 
 		for (i = 0; i < nanomq_conf->tcp_list.count; i++) {
-			if ((rv = nano_listen(sock,
-			         nanomq_conf->tcp_list.nodes[i]->url, NULL, 0,
-			         nanomq_conf,
-			         nanomq_conf->tcp_list.nodes[i]->mount_point)) != 0) {
+			conf_tcp *node = nanomq_conf->tcp_list.nodes[i];
+			if (node->enable &&
+			    (rv = nano_listen(sock, node->url, NULL, 0,
+			         nanomq_conf, node->mount_point)) != 0) {
 				NANO_NNG_FATAL("broker nng_listen", rv);
 			}
+		}
+	}
+
+	if (nanomq_conf->uds_enable &&
+	    (rv = nano_listen_uds(sock, nanomq_conf->uds_url, nanomq_conf,
+	         nanomq_conf->uds_mount_point, nanomq_conf->uds_permissions)) != 0) {
+		NANO_NNG_FATAL("broker MQTT UDS listener", rv);
+	}
+	for (i = 0; i < nanomq_conf->uds_list.count; i++) {
+		conf_uds *node = nanomq_conf->uds_list.nodes[i];
+		if (node->enable &&
+		    (rv = nano_listen_uds(sock, node->uds_url, nanomq_conf,
+		         node->mount_point, node->permissions)) != 0) {
+			NANO_NNG_FATAL("broker MQTT UDS listener", rv);
 		}
 	}
 
@@ -1583,12 +1597,8 @@ broker(conf *nanomq_conf)
 
 	if (nanomq_conf->http_server.enable) {
 		nanomq_conf->http_server.broker_sock = &sock;
-		if (start_rest_server(nanomq_conf) == 0) {
-			log_warn("NanoMQ (ver %d.%d.%d) Serving HTTP Server on http://%s:%d",
-					NANO_VER_MAJOR, NANO_VER_MINOR, NANO_VER_PATCH,
-					nanomq_conf->http_server.ip_addr, nanomq_conf->http_server.port);
-		} else {
-			log_error("Start rest server failed!");
+		if ((rv = start_rest_server(nanomq_conf)) != 0) {
+			NANO_NNG_FATAL("Start rest server failed!", rv);
 		}
 	}
 	// Init ACL Cache hash map
@@ -1620,14 +1630,10 @@ broker(conf *nanomq_conf)
 			cmd_works[i] = alloc_cmd_work(cmd_sock, nanomq_conf);
 		}
 
-		char *cmd_ipc_url = nanomq_conf->hook_ipc_url == NULL
+		char *cmd_ipc_url = nanomq_conf->cmd_ipc_url == NULL
 		    ? CMD_IPC_URL
 		    : nanomq_conf->cmd_ipc_url;
-		char *ipc_path = strstr(cmd_ipc_url, "ipc://") + strlen("ipc://");
-
-		if (nano_file_exists(ipc_path))
-			nng_file_delete(ipc_path);
-
+		// NNG handles stale IPC sockets without unlinking active listeners.
 		if ((rv = nng_listen(cmd_sock, cmd_ipc_url, NULL, 0)) != 0) {
 			NANO_NNG_FATAL("nng_listen ipc", rv);
 		}
@@ -1729,6 +1735,7 @@ print_usage(void)
 	       "| stop }\n\n");
 	printf("Options: \n");
 	printf("  --url <url>                Specify listener's url: "
+	       "'nmq-uds:///path/to/mqtt.sock', \r\n                             "
 	       "'nmq-tcp://host:port', \r\n                             "
 	       "'tls+nmq-tcp://host:port', \r\n                             "
 	       "'nmq-ws://host:port/path', \r\n                             "
@@ -1862,9 +1869,16 @@ store_pid()
 	return status;
 }
 
-static void
-predicate_url(conf *config, char *url)
+static bool
+set_listener_url(conf *config, const char *url)
 {
+	if (strncmp(url, BROKER_NMQ_UDS_URL_PREFIX "://",
+	        sizeof(BROKER_NMQ_UDS_URL_PREFIX "://") - 1) == 0) {
+		nng_strfree(config->uds_url);
+		config->uds_url = nng_strdup(url);
+		config->uds_enable = true;
+		return config->uds_url != NULL;
+	}
 	if (strncmp(BROKER_NMQ_TCP_URL_PREFIX, url,
 	        strlen(BROKER_NMQ_TCP_URL_PREFIX)) == 0 ||
 	    strncmp(BROKER_TCP_URL_PREFIX, url,
@@ -1872,8 +1886,7 @@ predicate_url(conf *config, char *url)
 		FREE_NONULL(config->url);
 		config->url = nng_strdup(url);
 		config->enable = true;
-	}
-	if (strncmp(BROKER_NMQ_TCP_TLS_URL_PREFIX, url,
+	} else if (strncmp(BROKER_NMQ_TCP_TLS_URL_PREFIX, url,
 	        strlen(BROKER_NMQ_TCP_TLS_URL_PREFIX)) == 0) {
 		FREE_NONULL(config->tls.url);
 		config->tls.enable = true;
@@ -1895,7 +1908,10 @@ predicate_url(conf *config, char *url)
 			config->websocket.url = nng_strdup(url);
 			config->websocket.enable = true;
 		}
+	} else {
+		return false;
 	}
+	return true;
 }
 // Return config file type
 int
@@ -1991,7 +2007,10 @@ broker_parse_opts(int argc, char **argv, conf *config)
 			config->qos_duration = atoi(arg);
 			break;
 		case OPT_URL:
-			predicate_url(config, arg);
+			if (!set_listener_url(config, arg)) {
+				fprintf(stderr, "Invalid --url, use nmq-uds:///path for Unix sockets\n");
+				return false;
+			}
 			break;
 		case OPT_TLS_CA:
 			FREE_NONULL(config->tls.ca);
@@ -2092,9 +2111,39 @@ broker_parse_opts(int argc, char **argv, conf *config)
 	return rv == -1;
 }
 
+static void
+broker_listener_defaults(conf *config)
+{
+	// A CLI HTTP override must not turn an invalid UDS path into a TCP bind.
+	if (config->http_server.uds_invalid) {
+		config->http_server.enable = false;
+	}
+	// The legacy broker URL can also be supplied by the environment.
+	if (config->enable && config->url &&
+	    strncmp(config->url, BROKER_NMQ_UDS_URL_PREFIX "://",
+	        strlen(BROKER_NMQ_UDS_URL_PREFIX "://")) == 0) {
+		if (!config->uds_url) {
+			config->uds_url = config->url;
+			config->uds_enable = true;
+		} else {
+			nng_strfree(config->url);
+		}
+		config->url = NULL;
+	}
+	// A UDS-only command line must not implicitly open TCP port 1883.
+	if (config->enable && !config->url && config->tcp_list.count == 0 &&
+	    !config->uds_enable && config->uds_list.count == 0) {
+		config->url = nng_strdup(CONF_TCP_URL_DEFAULT);
+	}
+}
+
 static int
 broker_conf_init_late(conf *config)
 {
+	if (config->uds_invalid || (config->uds_enable && !config->uds_url)) {
+		fprintf(stderr, "Invalid Unix socket configuration\n");
+		return NNG_EADDRINVAL;
+	}
 	int rv = conf_init_late(config);
 	if (rv != 0) {
 		fprintf(stderr, "Cannot initialize broker configuration: %s\n",
@@ -2172,13 +2221,7 @@ broker_start(int argc, char **argv)
 		exit(EXIT_FAILURE);
 	}
 
-	if (nanomq_conf->enable) {
-		if (nanomq_conf->tcp_list.count == 0) {
-			nanomq_conf->url = nanomq_conf->url != NULL
-			    ? nanomq_conf->url
-			    : nng_strdup(CONF_TCP_URL_DEFAULT);
-		}
-	}
+	broker_listener_defaults(nanomq_conf);
 
 	if (nanomq_conf->tls.enable) {
 		if (nanomq_conf->tls_list.count == 0) {
@@ -2262,13 +2305,7 @@ broker_start_with_conf(void *nmq_conf)
 		read_env_conf(nanomq_conf);
 	}
 
-	if (nanomq_conf->enable) {
-		if (nanomq_conf->tcp_list.count == 0) {
-			nanomq_conf->url = nanomq_conf->url != NULL
-			    ? nanomq_conf->url
-			    : nng_strdup(CONF_TCP_URL_DEFAULT);
-		}
-	}
+	broker_listener_defaults(nanomq_conf);
 
 	if (nanomq_conf->tls.enable) {
 		if (nanomq_conf->tls_list.count == 0) {
@@ -2398,7 +2435,7 @@ broker_reload(int argc, char **argv)
 	}
 	char *msg = encode_client_cmd(nanomq_conf->conf_file, rc);
 
-	char *cmd_ipc_url = nanomq_conf->hook_ipc_url == NULL
+	char *cmd_ipc_url = nanomq_conf->cmd_ipc_url == NULL
 	    ? CMD_IPC_URL
 	    : nanomq_conf->cmd_ipc_url;
 	start_cmd_client(msg, cmd_ipc_url);
@@ -2476,7 +2513,7 @@ broker_reload(int argc, char **argv)
 	}
 
 	char *msg = encode_client_cmd(nanomq_conf->conf_file, rc);
-	char *cmd_ipc_url = nanomq_conf->hook_ipc_url == NULL
+	char *cmd_ipc_url = nanomq_conf->cmd_ipc_url == NULL
 	    ? CMD_IPC_URL
 	    : nanomq_conf->cmd_ipc_url;
 

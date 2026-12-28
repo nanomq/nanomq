@@ -1,6 +1,56 @@
 # Listener 
 
-The Listener configuration allows you to specify settings for different types of connections that your NanoMQ broker can accept. There are four types of listeners: TCP Listener, SSL Listener, WebSocket Listener, and Secure WebSocket Listener.
+NanoMQ accepts MQTT connections over TCP, TLS, WebSocket, Secure WebSocket and Unix domain sockets (UDS).
+
+## MQTT over Unix domain sockets
+
+On POSIX systems with filesystem sockets, build NanoMQ with `NNG_TRANSPORT_IPC` enabled in NNG. MQTT 3.1.1 and 5.0 packets travel directly over a Unix byte stream. Choose the scheme for the endpoint.
+
+| Endpoint | Example URL |
+| --- | --- |
+| NanoMQ listener, CLI `--url` | `nmq-uds:///tmp/nanomq-uds/mqtt.sock` |
+| NNG MQTT client or NanoMQ bridge | `mqtt-uds:///tmp/nanomq-uds/mqtt.sock` |
+| NNG HTTP server or client | `http+uds:///tmp/nanomq-uds/rest.sock` |
+
+Change the sample REST password, then start `etc/nanomq_uds.conf` from the repository root.
+
+```sh
+mkdir -p -m 700 /tmp/nanomq-uds
+nanomq start --conf etc/nanomq_uds.conf
+```
+
+The MQTT section in the example uses a single local socket.
+
+```hcl
+listeners.tcp.enable = false
+listeners.uds {
+    uds_url = "/tmp/nanomq-uds/mqtt.sock"
+    permissions = "0600"
+}
+```
+
+For a mixed deployment, replace `listeners.tcp.enable = false` with `listeners.tcp.bind = "127.0.0.1:1883"`. Explicit TCP, TLS and WebSocket listeners remain independent. For local-only deployments, check all listeners and the outbound bridge and WebHook addresses.
+
+- Give each service its own absolute `uds_url`. The filename must fit in the system's `sun_path` and cannot contain `?` or `#` or end in `/`. An invalid enabled MQTT socket prevents startup.
+- `permissions` defaults to `"0600"`. Use quoted octal strings. Numeric values are decimal. For group access use `"0660"` and prepare a directory with the correct group inheritance and search permissions. NanoMQ creates missing MQTT and REST parent directories with mode `0700`.
+- You can also use `nanomq start --url nmq-uds:///tmp/nanomq-uds/mqtt.sock` or configure the default UDS listener with `NANOMQ_UDS_URL` and `NANOMQ_UDS_ENABLE`. Without listener configuration the usual TCP default still applies.
+- Use `listeners.uds.<name>` for multiple sockets and `enable = false` to disable an individual listener. NanoMQ adds a slash after `mount_point`, so the following listener maps incoming `speed` to `tenant/speed`.
+
+```hcl
+listeners.uds.sensors {
+    uds_url = "/tmp/nanomq-uds/sensors.sock"
+    mount_point = "tenant"
+    permissions = "0660"
+}
+```
+
+Configure [REST](./http-server.md), [WebHook](./webhook.md) and [MQTT bridges](./bridges.md) separately. Internal command and event channels use `system.cmd_ipc_url` and `system.hook_ipc_url`. Create their parent directories before startup when using custom paths.
+
+On Linux, run the integration test from the source root with the path to your NanoMQ executable. It starts temporary instances and verifies MQTT, REST, bridges, WebHook and the actual listening ports.
+
+```sh
+python3 nanomq/tests/broker_uds_test.py build/nanomq/nanomq
+```
 
 ## MQTT/TCP Listener - 1883
 

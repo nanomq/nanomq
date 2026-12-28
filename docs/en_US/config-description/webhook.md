@@ -2,6 +2,21 @@
 
 In NanoMQ, the WebHook feature enables the broker to send HTTP requests to designated endpoints upon the occurrence of specific events. These events include client connections, message publications, session terminations, and more. This feature empowers you to integrate NanoMQ with other services and build complex event-driven architectures.
 
+## WebHook over a Unix domain socket
+
+Start the receiver first. `uds_url` selects its socket file. `url` supplies the Host header, request path and query string. This example sends `POST /events?source=broker`. Use plain HTTP. A path such as `url = "/events"` uses `localhost` as the host. Omitting `url` selects `/`.
+
+```hcl
+webhook {
+    uds_url = "/tmp/nanomq-uds/events.sock"
+    url = "http://localhost/events?source=broker"
+    headers.content-type = "application/json"
+    body.encoding = plain
+    pool_size = 1
+    events = [{ event = "on_message_publish", topic = "local/events" }]
+}
+```
+
 ## **Example Configuration**
 
 ```hcl

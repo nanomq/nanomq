@@ -47,6 +47,7 @@ struct hook_work {
 	nng_http_client *client;
 	nng_http_conn   *conn;
 	nng_url         *url;
+	nng_url         *dial_url;
 };
 
 static void hook_work_cb(void *arg);
@@ -99,7 +100,7 @@ send_msg(hook_work *w, nng_msg *msg)
 				goto out;
 			}
 		}
-		if ((rv = nng_http_client_alloc(&w->client, w->url)) != 0) {
+		if ((rv = nng_http_client_alloc(&w->client, w->dial_url)) != 0) {
 			log_error("init failed: %s\n", nng_strerror(rv));
 			nng_msg_free(msg);
 			goto out;
@@ -252,6 +253,10 @@ http_aio_cb(void *arg)
 					conf->headers[i]->value);
 			}
 
+			if (work->dial_url != work->url &&
+			    nng_http_req_get_header(work->req, "Connection") == NULL) {
+				nng_http_req_set_header(work->req, "Connection", "close");
+			}
 			nng_http_req_set_method(work->req, "POST");
 			nng_http_req_set_data(
 				work->req, nng_msg_body(msg), nng_msg_len(msg));
@@ -283,7 +288,7 @@ next:
 			nng_mtx_unlock(work->mtx);
 			return;
 		}
-		if ((rv = nng_http_client_alloc(&work->client, work->url)) != 0) {
+		if ((rv = nng_http_client_alloc(&work->client, work->dial_url)) != 0) {
 			log_error("init failed: %s\n", nng_strerror(rv));
 			nng_msg_free(msg);
 			work->busy = false;
@@ -344,6 +349,58 @@ hook_work_cb(void *arg)
 	}
 }
 
+// The Unix socket selects the transport. The logical HTTP URL still
+// supplies the Host header, request path and query string.
+static int
+hook_urls(hook_work *w, const conf_web_hook *conf)
+{
+	const char *url = conf->url;
+	int         rv;
+	if (conf->uds_url == NULL) {
+		if (url == NULL) {
+			return NNG_EADDRINVAL;
+		}
+		if ((rv = nng_url_parse(&w->url, url)) != 0) {
+			return rv;
+		}
+		w->dial_url = w->url;
+		return 0;
+	}
+
+	char dial[NNG_MAXADDRSTRLEN];
+	int  len = snprintf(dial, sizeof(dial), "http+uds://%s", conf->uds_url);
+	if (len < 0 || (size_t) len >= sizeof(dial)) {
+		return NNG_EADDRINVAL;
+	}
+	if (url == NULL || *url == '\0') {
+		url = "/";
+	}
+	if (url[0] == '/') {
+		const char origin[] = "http://localhost";
+		size_t     size = sizeof(origin) + strlen(url);
+		char      *target = nng_alloc(size);
+		if (target == NULL) {
+			return NNG_ENOMEM;
+		}
+		snprintf(target, size, "%s%s", origin, url);
+		rv = nng_url_parse(&w->url, target);
+		nng_free(target, size);
+	} else {
+		rv = nng_url_parse(&w->url, url);
+	}
+	if (rv != 0) {
+		return rv;
+	}
+	if (strcmp(w->url->u_scheme, "http") != 0) {
+		nng_url_free(w->url);
+		return NNG_EADDRINVAL;
+	}
+	if ((rv = nng_url_parse(&w->dial_url, dial)) != 0) {
+		nng_url_free(w->url);
+	}
+	return rv;
+}
+
 static struct hook_work *
 alloc_work(nng_socket sock, conf_web_hook *conf)
 {
@@ -366,8 +423,8 @@ alloc_work(nng_socket sock, conf_web_hook *conf)
 		if ((rv = nng_aio_alloc(&w->http_aio, http_aio_cb, w)) != 0) {
 			NANO_NNG_FATAL("nng_aio_alloc", rv);
 		}
-		if ((rv = nng_url_parse(&w->url, conf->url)) != 0) {
-			NANO_NNG_FATAL("nng_http_alloc", rv);
+		if ((rv = hook_urls(w, conf)) != 0) {
+			NANO_NNG_FATAL("Webhook URL", rv);
 		}
 	}
 
@@ -430,9 +487,19 @@ hook_cb(void *arg)
 
 out:
 	for (i = 0; i < works_num; i++) {
-		nng_free(works[i], sizeof(struct hook_work));
+		hook_work *w = works[i];
+		if (w->dial_url != w->url) {
+			nng_url_free(w->dial_url);
+		}
+		nng_url_free(w->url);
+		nng_aio_free(w->http_aio);
+		nng_aio_free(w->aio);
+		nng_lmq_free(w->lmq);
+		nng_mtx_free(w->mtx);
+		nng_free(w, sizeof(*w));
 	}
 	nng_free(works, works_num * sizeof(struct hook_work *));
+	nng_close(sock);
 }
 
 int

@@ -52,6 +52,12 @@ if(NANOMQ_TESTS)
     set_tests_properties(nanomq.broker_order_backpressure_test PROPERTIES
         ENVIRONMENT "ORDER_TEST_PARALLEL=2;ORDER_TEST_PUBLISHERS=4"
         RUN_SERIAL TRUE SKIP_RETURN_CODE 77 TIMEOUT 240)
+    if(UNIX AND NNG_TRANSPORT_IPC)
+        add_test(NAME nanomq.broker_order_uds_test COMMAND broker_order_test)
+        set_tests_properties(nanomq.broker_order_uds_test PROPERTIES
+            ENVIRONMENT "ORDER_TEST_UDS=1;ORDER_TEST_PARALLEL=2;ORDER_TEST_PUBLISHERS=4;ORDER_TEST_MESSAGES=256"
+            RUN_SERIAL TRUE SKIP_RETURN_CODE 77 TIMEOUT 240)
+    endif()
     target_include_directories(broker_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../../nng/src")
     target_include_directories(broker_dup_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../../nng/src")
     target_compile_definitions(broker_dup_test PRIVATE

@@ -5,6 +5,19 @@
 - 根据预定的规则，将消息转发至指定的桥接节点；
 - 对桥接节点上的特定主题进行订阅，并在接收到消息后在本地节点或集群内进行传递和转发。
 
+## 通过 Unix 域套接字桥接 MQTT
+
+普通 MQTT 桥接可使用 `mqtt-uds://` 连接另一个本地 Broker 的 [MQTT 监听器](./listener.md)。保留原有 MQTT 版本和主题映射配置。该模式不使用 TCP 选项，不支持 TLS 或混合桥接。
+
+```hcl
+bridges.mqtt.local {
+    server = "mqtt-uds:///tmp/nanomq-uds/upstream.sock"
+    proto_ver = 5
+    clientid = "local-bridge"
+    forwards = [{ local_topic = "local/events", remote_topic = "events", qos = 1 }]
+}
+```
+
 ## MQTT over TCP 桥接
 
 本节将介绍 MQTT over TCP 数据桥接相关的配置参数。

@@ -2,6 +2,26 @@
 
 The following configuration sets up an HTTP server for NanoMQ, including the server port, connection limit, authentication type, and JWT public key file if JWT authentication is used.
 
+## REST over a Unix domain socket
+
+`uds_url` replaces the IP and port for this HTTP server. An invalid socket path or mode disables this listener without falling back to TCP. You can also set `NANOMQ_HTTP_SERVER_ENABLE=true` and `NANOMQ_HTTP_SERVER_UDS_URL` together. See [MQTT listeners](./listener.md) for path and permission rules.
+
+```hcl
+http_server {
+    uds_url = "/tmp/nanomq-uds/rest.sock"
+    permissions = "0600"
+    auth_type = "basic"
+    username = "admin"
+    password = "change-me"
+}
+```
+
+Run curl from another terminal using the configured password.
+
+```sh
+curl --unix-socket /tmp/nanomq-uds/rest.sock -u admin:change-me http://localhost/api/v4/clients
+```
+
 ## Example Configuration
 
 ```hcl

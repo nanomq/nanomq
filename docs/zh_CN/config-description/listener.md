@@ -1,6 +1,56 @@
 # 监听器（ Listener ） 
 
-NanoMQ 支持四种监听器类型：TCP 监听器，SSL 监听器，WebSocket 监听器和 Secure WebSocket 监听器。
+NanoMQ 支持 TCP、TLS、WebSocket、Secure WebSocket 和 Unix 域套接字（UDS）监听器。
+
+## MQTT over Unix 域套接字
+
+在支持文件系统套接字的 POSIX 系统上，使用开启 `NNG_TRANSPORT_IPC` 的 NNG 构建 NanoMQ。客户端通过 Unix 字节流直接收发 MQTT 报文，支持 MQTT 3.1.1 和 5.0。监听与客户端地址使用不同的协议名。
+
+| 用途 | 地址示例 |
+| --- | --- |
+| NanoMQ 命令行 `--url` | `nmq-uds:///tmp/nanomq-uds/mqtt.sock` |
+| NNG MQTT 客户端或 NanoMQ 桥接 | `mqtt-uds:///tmp/nanomq-uds/mqtt.sock` |
+| NNG HTTP 服务端或客户端 | `http+uds:///tmp/nanomq-uds/rest.sock` |
+
+从仓库根目录启动 `etc/nanomq_uds.conf` 示例。首次运行前请修改 REST 示例密码。
+
+```sh
+mkdir -p -m 700 /tmp/nanomq-uds
+nanomq start --conf etc/nanomq_uds.conf
+```
+
+示例的 MQTT 配置如下。
+
+```hcl
+listeners.tcp.enable = false
+listeners.uds {
+    uds_url = "/tmp/nanomq-uds/mqtt.sock"
+    permissions = "0600"
+}
+```
+
+要同时监听 TCP，将 `listeners.tcp.enable = false` 替换为 `listeners.tcp.bind = "127.0.0.1:1883"`。UDS 配置会保留其他显式启用的 TCP、TLS 和 WebSocket 监听器。需要纯本地通信时，请检查全部监听器以及桥接和 WebHook 的出站地址。
+
+- `uds_url` 使用绝对文件路径，各服务分配不同的文件名。路径需要符合系统 `sun_path` 的长度限制，且不能包含 `?`、`#` 或以 `/` 结尾。启用的 MQTT UDS 地址无效时启动失败。
+- `permissions` 默认为 `"0600"`。建议使用带引号的八进制字符串，数字按十进制解析。如需同组的不同用户共享，可使用 `"0660"`，并预先配置目录属组、访问权限和套接字的组继承。NanoMQ 为 MQTT 和 REST 新建的父目录权限为 `0700`。
+- 也可使用 `nanomq start --url nmq-uds:///tmp/nanomq-uds/mqtt.sock` 或通过 `NANOMQ_UDS_URL` 和 `NANOMQ_UDS_ENABLE` 设置默认 UDS 监听器。未配置任何监听器时仍沿用原有 TCP 默认值。
+- 多个监听器使用 `listeners.uds.<名称>` 分别配置。`enable = false` 可关闭单个监听器。`mount_point` 会自动追加分隔符，下例将传入的 `speed` 映射为 `tenant/speed`。
+
+```hcl
+listeners.uds.sensors {
+    uds_url = "/tmp/nanomq-uds/sensors.sock"
+    mount_point = "tenant"
+    permissions = "0660"
+}
+```
+
+[REST](./http-server.md)、[WebHook](./webhook.md) 和 [MQTT 桥接](./bridges.md) 分别配置。内部命令和事件通道使用 `system.cmd_ipc_url` 和 `system.hook_ipc_url`，使用自定义路径时请在启动前准备好父目录。
+
+在 Linux 上，可从源码根目录运行以下集成测试。它将启动临时实例并检查 MQTT、REST、桥接、WebHook 和实际监听端口。请将最后一个参数替换为本机的 NanoMQ 可执行文件路径。
+
+```sh
+python3 nanomq/tests/broker_uds_test.py build/nanomq/nanomq
+```
 
 ## MQTT/TCP 监听器 - 1883
 

@@ -181,6 +181,9 @@ get_http_config(conf_http_server *http)
 	cJSON_AddBoolToObject(http_obj, "enable", http->enable);
 	cJSON_AddNumberToObject(http_obj, "port", http->port);
 	cJSON_AddStringOrNullToObject(http_obj, "addr", http->ip_addr);
+	if (http->uds_url != NULL) {
+		cJSON_AddStringToObject(http_obj, "uds_url", http->uds_url);
+	}
 
 	if (http->cred_mtx != NULL) {
 		nng_mtx_lock(http->cred_mtx);

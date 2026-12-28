@@ -245,7 +245,7 @@ int
 main(void)
 {
 	setvbuf(stdout, NULL, _IOLBF, 0);
-	if (!test_env_allows_network_binds()) {
+	if (!getenv("ORDER_TEST_UDS") && !test_env_allows_network_binds()) {
 		return 77;
 	}
 #ifndef NANO_PLATFORM_WINDOWS
@@ -255,19 +255,36 @@ main(void)
 	assert(setenv("NANOMQ_PID_FILE", pid_path, 1) == 0);
 #endif
 	char url[80], broker_url[80];
-	nng_sockaddr addr;
-	nng_stream_listener *reserved;
-	assert(nng_stream_listener_alloc(&reserved, "tcp://127.0.0.1:0") == 0);
-	assert(nng_stream_listener_listen(reserved) == 0);
-	assert(nng_stream_listener_get_addr(reserved, NNG_OPT_LOCADDR, &addr) == 0);
-	uint8_t *bytes = (void *) &addr.s_in.sa_port;
-	uint16_t port = ((uint16_t) bytes[0] << 8) | bytes[1];
-	snprintf(url, sizeof(url), "tcp://127.0.0.1:%u", port);
-	snprintf(broker_url, sizeof(broker_url), "nmq-tcp://127.0.0.1:%u", port);
 	conf *cfg = nng_zalloc(sizeof(*cfg));
 	assert(cfg != NULL);
 	conf_init_default(cfg);
-	cfg->url = nng_strdup(broker_url);
+	cfg->ipc_internal = false;
+	nng_stream_listener *reserved = NULL;
+	uint16_t port = 0;
+#ifndef NANO_PLATFORM_WINDOWS
+	char dir[] = "/tmp/nmq-order-XXXXXX", path[64];
+	if (getenv("ORDER_TEST_UDS")) {
+		assert(mkdtemp(dir) != NULL);
+		snprintf(path, sizeof(path), "%s/broker.sock", dir);
+		snprintf(url, sizeof(url), "ipc://%s", path);
+		snprintf(broker_url, sizeof(broker_url), "nmq-uds://%s", path);
+		cfg->enable = false;
+		cfg->uds_enable = true;
+		cfg->uds_url = nng_strdup(broker_url);
+		cfg->uds_permissions = 0600;
+	} else
+#endif
+	{
+		nng_sockaddr addr;
+		assert(nng_stream_listener_alloc(&reserved, "tcp://127.0.0.1:0") == 0);
+		assert(nng_stream_listener_listen(reserved) == 0);
+		assert(nng_stream_listener_get_addr(reserved, NNG_OPT_LOCADDR, &addr) == 0);
+		uint8_t *bytes = (void *) &addr.s_in.sa_port;
+		port = ((uint16_t) bytes[0] << 8) | bytes[1];
+		snprintf(url, sizeof(url), "tcp://127.0.0.1:%u", port);
+		snprintf(broker_url, sizeof(broker_url), "nmq-tcp://127.0.0.1:%u", port);
+		cfg->url = nng_strdup(broker_url);
+	}
 	if (getenv("ORDER_TEST_PARALLEL")) {
 		cfg->parallel = atoi(getenv("ORDER_TEST_PARALLEL"));
 	}
@@ -275,10 +292,22 @@ main(void)
 	cfg->websocket.enable = false;
 	cfg->qos_duration = 60;
 	assert(conf_init_late(cfg) == 0);
-	nng_stream_listener_free(reserved);
+	if (reserved != NULL) {
+		nng_stream_listener_free(reserved);
+	}
 	nng_thread *broker;
 	assert(nng_thread_create(&broker, (void *) broker_start_with_conf, cfg) == 0);
-	assert(test_env_wait_for_tcp_listener(port, 5000));
+	if (port != 0) {
+		assert(test_env_wait_for_tcp_listener(port, 5000));
+	}
+#ifndef NANO_PLATFORM_WINDOWS
+	else {
+		for (int i = 0; i < 500 && access(path, F_OK) != 0; i++) {
+			nng_msleep(10);
+		}
+		assert(access(path, F_OK) == 0);
+	}
+#endif
 	unsigned publishers = getenv("ORDER_TEST_PUBLISHERS")
 	    ? atoi(getenv("ORDER_TEST_PUBLISHERS")) : 1;
 	unsigned count = getenv("ORDER_TEST_MESSAGES")
@@ -294,6 +323,10 @@ main(void)
 	nng_thread_destroy(broker);
 #ifndef NANO_PLATFORM_WINDOWS
 	unlink(pid_path);
+	if (port == 0) {
+		unlink(path);
+		rmdir(dir);
+	}
 #endif
 	return errors ? 1 : 0;
 }

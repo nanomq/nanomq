@@ -23,6 +23,7 @@
 #include "include/rest_api.h"
 #include "include/mqtt_api.h"
 #include "include/web_server.h"
+#include "include/version.h"
 
 typedef enum {
 	SEND_REQ, // Sending REQ request
@@ -185,17 +186,18 @@ rest_job_cb(void *arg)
 		job->msg = nng_aio_get_msg(aio);
 
 		// We got a reply, so give it back to the server.
-		http_msg *res_msg = (http_msg *) nng_msg_body(job->msg);
+		http_msg res_msg;
+		memcpy(&res_msg, nng_msg_body(job->msg), sizeof(res_msg));
 
-		if (res_msg->data_len > 0) {
+		if (res_msg.data_len > 0) {
 			rv = nng_http_res_copy_data(
-			    job->http_res, res_msg->data, res_msg->data_len);
+			    job->http_res, res_msg.data, res_msg.data_len);
 		} else {
 			rv = nng_http_res_set_data(job->http_res, "", 0);
 		}
 
 		if (rv != 0) {
-			if (res_msg->data_len > 0) {
+			if (res_msg.data_len > 0) {
 				rest_http_fatal(
 				    job, "nng_http_res_copy_data failed: %s", rv);
 			} else {
@@ -205,17 +207,17 @@ rest_job_cb(void *arg)
 			return;
 		}
 
-		nng_http_res_set_status(job->http_res, res_msg->status);
-		if (res_msg->content_type_len > 0) {
+		nng_http_res_set_status(job->http_res, res_msg.status);
+		if (res_msg.content_type_len > 0) {
 			nng_http_res_set_header(job->http_res, "Content-Type",
-			    res_msg->content_type);
+			    res_msg.content_type);
 		}
-		if (res_msg->token_len > 0) {
+		if (res_msg.token_len > 0) {
 			nng_http_res_set_header(
-			    job->http_res, "Cookies", res_msg->token);
+			    job->http_res, "Cookies", res_msg.token);
 		}
 
-		destory_http_msg(res_msg);
+		destory_http_msg(&res_msg);
 		nng_msg_clear(job->msg);
 		// Set the output - the HTTP server will send it
 		// back to the user agent with a 200 response.
@@ -280,28 +282,36 @@ rest_handle(nng_aio *aio)
 	nng_ctx_send(job->ctx, job->aio);
 }
 
-void
+static int
 rest_start(uint16_t port, char *addr, conf *conf)
 {
-	char              rest_addr[128];
+	char              rest_addr[NNG_MAXADDRSTRLEN];
+	const char       *path = conf->http_server.uds_url;
 	nng_http_server  *server;
 	nng_http_handler *handler;
 	nng_http_handler *handler_file;
 	nng_url          *url;
-	int               rv;
+	int               rv, len;
 
+	if (path != NULL) {
+		if ((rv = nano_uds_prepare_path(path)) != 0) {
+			return rv;
+		}
+		len = snprintf(rest_addr, sizeof(rest_addr), "http+uds://%s", path);
+	} else {
+		len = snprintf(rest_addr, sizeof(rest_addr), REST_HOST, addr, port);
+	}
+	if (len < 0 || (size_t) len >= sizeof(rest_addr)) {
+		return NNG_EADDRINVAL;
+	}
+	if ((rv = nng_url_parse(&url, rest_addr)) != 0) {
+		log_error("nng_url_parse %s failed", rest_addr);
+		return rv;
+	}
 	if ((rv = nng_mtx_alloc(&job_lock)) != 0) {
 		NANO_NNG_FATAL("nng_mtx_alloc", rv);
 	}
 	job_freelist = NULL;
-
-	// Set up some strings, etc.  We use the port number
-	// from the argument list.
-	snprintf(rest_addr, sizeof(rest_addr), REST_URL, addr, port);
-	if ((rv = nng_url_parse(&url, rest_addr)) != 0) {
-		log_error("nng_url_parse %s failed ", rest_addr);
-		return;
-	}
 
 	// Create the REQ socket, and put it in raw mode, connected to
 	// the remote REP server (our inproc server in this case).
@@ -319,9 +329,15 @@ rest_start(uint16_t port, char *addr, conf *conf)
 		NANO_NNG_FATAL("nng_http_server_hold", rv);
 	}
 
-	// Allocate the handler - we use a dynamic handler for REST
-	// using the function "rest_handle" declared above.
-	rv = nng_http_handler_alloc(&handler, url->u_path, rest_handle);
+	if (path != NULL) {
+		int mode = conf->http_server.uds_permissions;
+		if ((rv = nng_http_server_set_uds_permissions(server, mode)) != 0) {
+			NANO_NNG_FATAL("HTTP UDS permissions", rv);
+		}
+	}
+
+	// For UDS, url->u_path names the socket, not the HTTP request target.
+	rv = nng_http_handler_alloc(&handler, REST_URI_ROOT, rest_handle);
 	if (rv != 0) {
 		NANO_NNG_FATAL("nng_http_handler_alloc", rv);
 	}
@@ -370,6 +386,9 @@ rest_start(uint16_t port, char *addr, conf *conf)
 	}
 
 	nng_url_free(url);
+	log_warn("NanoMQ (ver %d.%d.%d) Serving HTTP Server on %s",
+	    NANO_VER_MAJOR, NANO_VER_MINOR, NANO_VER_PATCH, rest_addr);
+	return 0;
 }
 
 void
@@ -437,15 +456,17 @@ inproc_cb(void *arg)
 			NANO_NNG_FATAL("nng_ctx_recv", rv);
 		}
 
-		msg               = nng_aio_get_msg(work->aio);
-		http_msg *http_ct = (http_msg *) nng_msg_body(msg);
-		http_msg  res     = process_request(http_ct, work->conf, work->client_sock);
+		// REQ/REP can leave a four-byte offset in the message body.
+		// Only the struct needs an aligned copy, not the payload.
+		http_msg request;
+		msg = nng_aio_get_msg(work->aio);
+		memcpy(&request, nng_msg_body(msg), sizeof(request));
+		http_msg res = process_request(&request, work->conf, work->client_sock);
 
 		// response to client
 		nng_msg_alloc(&work->msg, sizeof(http_msg));
-		// TODO performace bottlenect here (Copy structure 3 times)
 		memcpy(nng_msg_body(work->msg), &res, sizeof(http_msg));
-		destory_http_msg(http_ct);
+		destory_http_msg(&request);
 		nng_msg_free(msg);
 
 		nng_aio_set_msg(work->aio, work->msg);
@@ -548,12 +569,8 @@ start_rest_server(conf *conf)
 	char *addr = conf->http_server.ip_addr != NULL
 	    ? conf->http_server.ip_addr
 	    : HTTP_DEFAULT_ADDR;
-	boot_time  = nng_clock();
-	log_info(REST_URL, addr, port);
-	rest_start(port, addr, conf);
-
-
-	return rv;
+	boot_time = nng_clock();
+	return rest_start(port, addr, conf);
 }
 
 void

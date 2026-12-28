@@ -30,6 +30,12 @@ static const char *quic_scheme = "mqtt-quic";
 static const char *tcp_scheme  = "mqtt-tcp";
 static const char *tls_scheme  = "tls+mqtt-tcp";
 
+static bool
+bridge_is_uds(const char *address)
+{
+	return strncmp(address, "mqtt-uds://", sizeof("mqtt-uds://") - 1) == 0;
+}
+
 // lock is necessary for protecting nni_sock
 static nng_mtx *reload_lock = NULL;
 
@@ -1324,6 +1330,11 @@ static int
 bridge_tcp_client(nng_socket *sock, conf *config, conf_bridge_node *node,
     bridge_param *out, bool reload)
 {
+	// UDS shares the MQTT byte-stream client, but has no TCP or TLS options.
+	bool uds = bridge_is_uds(node->address);
+	if (uds && node->tls.enable) {
+		return NNG_EINVAL;
+	}
 	int           rv;
 	nng_dialer    *dialer = (nng_dialer *) nng_zalloc(sizeof(*dialer));
 	bool          sock_opened = false;
@@ -1356,7 +1367,7 @@ bridge_tcp_client(nng_socket *sock, conf *config, conf_bridge_node *node,
 	nng_duration duration = (nng_duration) node->backoff_max * 1000;
 	nng_dialer_set(*dialer, NNG_OPT_MQTT_RECONNECT_BACKOFF_MAX, &duration, sizeof(nng_duration));
 
-	if (node->tcp.enable) {
+	if (!uds && node->tcp.enable) {
 		// set bridge dialer tcp options
 		bool nodelay   = node->tcp.nodelay == 1 ? true : false;
 		bool keepalive = node->tcp.keepalive == 1 ? true : false;
@@ -1550,7 +1561,8 @@ bridge_client(nng_socket *sock, conf *config, conf_bridge_node *node)
 	node->sock = (void *) sock;
 	node->bridge_arg = (void *) bridge_arg;
 
-	if (0 == strncmp(node->address, tcp_scheme, strlen(tcp_scheme)) ||
+	if (bridge_is_uds(node->address) ||
+	    0 == strncmp(node->address, tcp_scheme, strlen(tcp_scheme)) ||
 	    0 == strncmp(node->address, tls_scheme, strlen(tls_scheme))) {
 		rv = bridge_tcp_client(sock, config, node, bridge_arg, false);
 #if defined(SUPP_QUIC)
@@ -1726,7 +1738,8 @@ bridge_replace_socket(conf *config, conf_bridge_node *node,
 	if (node->address == NULL)
 		return -1;
 
-	if (0 == strncmp(node->address, tcp_scheme, strlen(tcp_scheme)) ||
+	if (bridge_is_uds(node->address) ||
+	    0 == strncmp(node->address, tcp_scheme, strlen(tcp_scheme)) ||
 	    0 == strncmp(node->address, tls_scheme, strlen(tls_scheme))) {
 #if defined(SUPP_QUIC)
 	} else if (0 ==
