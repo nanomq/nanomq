@@ -17,6 +17,7 @@
 
 #include <nng/mqtt/mqtt_client.h>
 #include <nng/nng.h>
+#include <nng/supplemental/nanolib/utils.h>
 #include <nng/supplemental/util/options.h>
 #include <nng/supplemental/util/platform.h>
 #include "nftp-codec/src/nftp.h"
@@ -229,7 +230,9 @@ client_publish(nng_socket sock, const char *topic, uint8_t *payload,
 
 	// create a PUBLISH message
 	nng_msg *pubmsg;
-	nng_mqtt_msg_alloc(&pubmsg, 0);
+	if ((rv = nng_mqtt_msg_alloc(&pubmsg, 0)) != 0) {
+		nng_fatal("nng_mqtt_msg_alloc", rv);
+	}
 	nng_mqtt_msg_set_packet_type(pubmsg, NNG_MQTT_PUBLISH);
 	nng_mqtt_msg_set_publish_dup(pubmsg, 0);
 	nng_mqtt_msg_set_publish_qos(pubmsg, qos);
@@ -238,9 +241,8 @@ client_publish(nng_socket sock, const char *topic, uint8_t *payload,
 	    pubmsg, (uint8_t *) payload, payload_len);
 	nng_mqtt_msg_set_publish_topic(pubmsg, topic);
 
-	// printf("Publishing to '%s' ...\n", topic);
-	if ((rv = nng_sendmsg(sock, pubmsg, NNG_FLAG_NONBLOCK)) != 0) {
-		fatal("nng_sendmsg", rv);
+	if ((rv = nng_mqtt_send_async(sock, pubmsg)) != 0) {
+		nng_fatal("nng_mqtt_send_async", rv);
 	}
 
 	return rv;
