@@ -56,21 +56,23 @@ nano_client_publish(nng_socket *sock, const char *topic, uint8_t *payload,
 
 	// create a PUBLISH message
 	nng_msg *pubmsg;
-	nng_mqtt_msg_alloc(&pubmsg, 0);
+	if ((rv = nng_mqtt_msg_alloc(&pubmsg, 0)) != 0) {
+		mqtt_property_free(props);
+		return rv;
+	}
 	nng_mqtt_msg_set_packet_type(pubmsg, NNG_MQTT_PUBLISH);
 	nng_mqtt_msg_set_publish_dup(pubmsg, false);
 	nng_mqtt_msg_set_publish_qos(pubmsg, qos);
-	nng_mqtt_msg_set_publish_payload(pubmsg, payload, len);
-	nng_mqtt_msg_set_publish_topic(pubmsg, topic);
 	if (props) {
 		nng_mqtt_msg_set_publish_property(pubmsg, props);
 	}
-
-	if ((rv = nng_sendmsg(*sock, pubmsg, NNG_FLAG_ALLOC)) != 0) {
-		log_debug("nng_sendmsg failed %s", nng_strerror(rv));
+	if ((rv = nng_mqtt_msg_set_publish_topic(pubmsg, topic)) != 0 ||
+	    (len != 0 && (rv = nng_mqtt_msg_set_publish_payload(
+	                       pubmsg, payload, len)) != 0)) {
+		nng_msg_free(pubmsg);
+		return rv;
 	}
-
-	return 0;
+	return nng_mqtt_send_async(*sock, pubmsg);
 }
 
 static void
