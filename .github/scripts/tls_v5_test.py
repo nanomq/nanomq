@@ -6,9 +6,9 @@ import shlex
 import os
 from multiprocessing import Process, Value
 import time
-import threading
 import signal
 from process_utils import stop_process
+from shared_subscription import run_shared_subscription
 
 g_port = 8883
 g_addr = "127.0.0.1"
@@ -22,10 +22,6 @@ g_pub = "mosquitto_pub"
 # g_url = " -h {addr} -p {port} --cafile {cacert} --cert {cert} --key {key} --insecure".format(addr = g_addr, port = g_port, cacert = g_cacert, cert = g_cert, key = g_key)
 g_url = " -h {addr} -p {port} --cafile {cacert} --insecure ".format(addr = g_addr, port = g_port, cacert = g_cacert)
 
-cnt = 0
-non_cnt = 0
-shared_cnt = 0
-lock = threading.Lock()
 
 def set_port(port):
     global g_port
@@ -43,24 +39,6 @@ def clear_subclients():
             except ProcessLookupError:
                 pass
     entries.close()
-
-def wait_message(process, route):
-    global cnt 
-    global non_cnt 
-    global shared_cnt 
-    while True:
-        output = process.stdout.readline()
-        if output == "":
-            return
-        if output.strip() == 'message':
-            lock.acquire()
-            if route == 1:
-                cnt += 1
-            elif route == 2:
-                non_cnt += 1
-            else:
-                shared_cnt += 1
-            lock.release()
 
 def cnt_substr(cmd, n, pid, message):
     process = subprocess.Popen(cmd,
@@ -88,137 +66,8 @@ def cnt_message(cmd, n, pid, message):
             n.value += 1
 
 def test_shared_subscription():
-    # QoS 1 so the publisher's disconnect cannot race its queued publishes
-    # on a slow broker (same failure mode as the topic-alias test)
-    p_cmd = g_pub + g_url + "-t 'topic_share' -V 5 -m message -d -q 1 --repeat 10"
-    s_cmd = g_sub + g_url + "-t '$share/a/topic_share'"
-    ss_cmd = g_sub + g_url + "-t '$share/b/topic_share'"
-    sn_cmd = g_sub + g_url + "-t topic_share"
+    return run_shared_subscription(g_pub, g_sub, g_url, pub_qos=1, stagger=0.05)
 
-    pub_cmd = shlex.split(p_cmd)
-    sub_cmd = shlex.split(s_cmd)
-    sub_cmd_shared = shlex.split(ss_cmd)
-    sub_cmd_non_shared = shlex.split(sn_cmd)
-    process1 = subprocess.Popen(sub_cmd,
-                               stdout=subprocess.PIPE,
-                               universal_newlines=True)
-    time.sleep(0.05)
-    process2 = subprocess.Popen(sub_cmd,
-                               stdout=subprocess.PIPE,
-                               universal_newlines=True)
-    time.sleep(0.05)
-    process3 = subprocess.Popen(sub_cmd,
-                               stdout=subprocess.PIPE,
-                               universal_newlines=True)
-    time.sleep(0.05)
-    process4 = subprocess.Popen(sub_cmd_non_shared,
-                               stdout=subprocess.PIPE,
-                               universal_newlines=True)
-    time.sleep(0.05)
-    process5 = subprocess.Popen(sub_cmd_shared,
-                               stdout=subprocess.PIPE,
-                               universal_newlines=True)
-    time.sleep(6)
-    process6 = subprocess.Popen(pub_cmd,
-                               stdout=subprocess.PIPE,
-                               universal_newlines=True)
-
-    def cleanup():
-        for process in (process1, process2, process3, process4, process5, process6):
-            stop_process(process)
-
-    t1 = threading.Thread(target=wait_message, args=(process1, 1))
-    t2 = threading.Thread(target=wait_message, args=(process2, 1))
-    t3 = threading.Thread(target=wait_message, args=(process3, 1))
-    t4 = threading.Thread(target=wait_message, args=(process4, 2))
-    t5 = threading.Thread(target=wait_message, args=(process5, 3))
-
-    t1.daemon = True
-    t2.daemon = True
-    t3.daemon = True
-    t4.daemon = True
-    t5.daemon = True
-
-    t1.start()
-    t2.start()
-    t3.start()
-    t4.start()
-    t5.start()
-    
-    times = 0
-    while True:
-        lock.acquire()
-        if cnt == 10:
-            lock.release()
-            stop_process(process1)
-            stop_process(process2)
-            stop_process(process3)
-            break
-        lock.release()
-        times += 1
-        time.sleep(1)
-        if times == 15:
-            print("Shared client did not receive message * 10")
-            print(p_cmd)
-            print(s_cmd)
-            print(ss_cmd)
-            print(ss_cmd)
-            print(ss_cmd)
-            print(sn_cmd)
-
-            print("Shared subscription test failed!")
-            cleanup()
-            return False
-    
-    times = 0
-    while True:
-        lock.acquire()
-        if non_cnt == 10:
-            lock.release()
-            stop_process(process4)
-            break
-        lock.release()
-        times += 1
-        time.sleep(1)
-        if times == 15:
-            print("Shared client did not receive message * 10")
-            print(p_cmd)
-            print(s_cmd)
-            print(ss_cmd)
-            print(ss_cmd)
-            print(ss_cmd)
-            print(sn_cmd)
-
-            print("Shared subscription test failed!")
-            cleanup()
-            return False
-    
-    times = 0
-    while True:
-        lock.acquire()
-        if shared_cnt == 10:
-            lock.release()
-            stop_process(process5)
-            break
-        lock.release()
-        times += 1
-        time.sleep(1)
-        if times == 15:
-            print("Shared client did not receive message * 10")
-            print(p_cmd)
-            print(s_cmd)
-            print(ss_cmd)
-            print(ss_cmd)
-            print(ss_cmd)
-            print(sn_cmd)
-
-            print("Shared subscription test failed!")
-            cleanup()
-            return False
-
-    cleanup()
-    print("Shared subscription test passed!")
-    return True
 
 def test_topic_alias():
     # QoS 1 subscription so delivery is at-least-once: at QoS 0 the broker
