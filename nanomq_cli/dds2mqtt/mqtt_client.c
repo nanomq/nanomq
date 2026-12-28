@@ -225,7 +225,10 @@ client_publish(nng_socket sock, const char *topic, uint8_t *payload,
 
 	// create a PUBLISH message
 	nng_msg *pubmsg;
-	nng_mqtt_msg_alloc(&pubmsg, 0);
+	if ((rv = nng_mqtt_msg_alloc(&pubmsg, 0)) != 0) {
+		log_dds("nng_mqtt_msg_alloc: %s\n", nng_strerror(rv));
+		return rv;
+	}
 	nng_mqtt_msg_set_packet_type(pubmsg, NNG_MQTT_PUBLISH);
 	nng_mqtt_msg_set_publish_dup(pubmsg, 0);
 	nng_mqtt_msg_set_publish_qos(pubmsg, qos);
@@ -240,8 +243,8 @@ client_publish(nng_socket sock, const char *topic, uint8_t *payload,
 		log_dds("%s", print);
 	}
 
-	if ((rv = nng_sendmsg(sock, pubmsg, NNG_FLAG_NONBLOCK)) != 0) {
-		log_dds("nng_sendmsg: %s\n", nng_strerror(rv));
+	if ((rv = nng_mqtt_send_async(sock, pubmsg)) != 0) {
+		log_dds("nng_mqtt_send_async: %s\n", nng_strerror(rv));
 	}
 
 	return rv;

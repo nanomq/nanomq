@@ -61,7 +61,7 @@ connect_cb(nng_pipe p, nng_pipe_ev ev, void *arg)
 	printf("%s: connected!\n", __FUNCTION__);
 	nng_socket sock = *(nng_socket *) arg;
 
-	nng_mqtt_topic_qos topic_qos[1];
+	nng_mqtt_topic_qos topic_qos[1] = { 0 };
 
 	// set_sub_topic(topic_qos, 0, &conf->sub_topic);
 	printf("topic: %s\n", conf_g->sub_topic);
@@ -73,15 +73,16 @@ connect_cb(nng_pipe p, nng_pipe_ev ev, void *arg)
 	    sizeof(topic_qos) / sizeof(nng_mqtt_topic_qos);
 
 	nng_msg *msg;
-	nng_mqtt_msg_alloc(&msg, 0);
+	int rv = nng_mqtt_msg_alloc(&msg, 0);
+	if (rv != 0) {
+		proxy_fatal("nng_mqtt_msg_alloc", rv);
+		return;
+	}
 	nng_mqtt_msg_set_packet_type(msg, NNG_MQTT_SUBSCRIBE);
 	nng_mqtt_msg_set_subscribe_topics(msg, topic_qos, topic_qos_count);
 
-	// Send subscribe message
-	int rv = 0;
-	rv     = nng_sendmsg(sock, msg, NNG_FLAG_NONBLOCK);
-	if (rv != 0) {
-		proxy_fatal("nng_sendmsg", rv);
+	if ((rv = nng_mqtt_send_async(sock, msg)) != 0) {
+		proxy_fatal("nng_mqtt_send_async", rv);
 	}
 }
 
@@ -166,7 +167,10 @@ client_publish(nng_socket sock, const char *topic, uint8_t *payload,
 
 	// create a PUBLISH message
 	nng_msg *pubmsg;
-	nng_mqtt_msg_alloc(&pubmsg, 0);
+	if ((rv = nng_mqtt_msg_alloc(&pubmsg, 0)) != 0) {
+		proxy_fatal("nng_mqtt_msg_alloc", rv);
+		return rv;
+	}
 	nng_mqtt_msg_set_packet_type(pubmsg, NNG_MQTT_PUBLISH);
 	nng_mqtt_msg_set_publish_dup(pubmsg, 0);
 	nng_mqtt_msg_set_publish_qos(pubmsg, qos);
@@ -175,9 +179,8 @@ client_publish(nng_socket sock, const char *topic, uint8_t *payload,
 	    pubmsg, (uint8_t *) payload, payload_len);
 	nng_mqtt_msg_set_publish_topic(pubmsg, topic);
 
-	// printf("Publishing '%s' to '%s' ...\n", payload, topic);
-	if ((rv = nng_sendmsg(sock, pubmsg, NNG_FLAG_NONBLOCK)) != 0) {
-		proxy_fatal("nng_sendmsg", rv);
+	if ((rv = nng_mqtt_send_async(sock, pubmsg)) != 0) {
+		proxy_fatal("nng_mqtt_send_async", rv);
 	}
 
 	return rv;
