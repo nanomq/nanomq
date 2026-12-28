@@ -908,12 +908,11 @@ create_client(nng_socket *sock, nng_socket psock, struct work **works,
 
 	nng_dialer_start(dialer, NNG_FLAG_NONBLOCK);
 	if (param->nng_opts->topic_count > 0) {
-		nng_msg *sub_msg;
-		nng_mqtt_msg_alloc(&sub_msg, 0);
-		nng_mqtt_msg_set_packet_type(sub_msg, NNG_MQTT_SUBSCRIBE);
-
 		nng_mqtt_topic_qos *topics_qos =
 		    nng_mqtt_topic_qos_array_create(param->nng_opts->topic_count);
+		if (topics_qos == NULL) {
+			nng_fatal("nng_mqtt_topic_qos_array_create", NNG_ENOMEM);
+		}
 
 		size_t i = 0;
 		for (struct topic *tp = param->nng_opts->topic;
@@ -923,14 +922,12 @@ create_client(nng_socket *sock, nng_socket psock, struct work **works,
 			    topics_qos, i, tp->val, param->nng_opts->qos, 1, 0, 0);
 		}
 
-		nng_mqtt_msg_set_subscribe_topics(
-		    sub_msg, topics_qos, param->nng_opts->topic_count);
-
+		rv = nng_mqtt_subscribe(*sock, topics_qos, (uint32_t) i, NULL);
 		nng_mqtt_topic_qos_array_free(
 		    topics_qos, param->nng_opts->topic_count);
-
-		// Send subscribe message
-		nng_sendmsg(*param->sock, sub_msg, 0);
+		if (rv != 0) {
+			nng_fatal("nng_mqtt_subscribe", rv);
+		}
 	}
 }
 
