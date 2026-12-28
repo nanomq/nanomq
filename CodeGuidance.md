@@ -60,6 +60,17 @@ This is a brief introduction for NanoMQ project, note that code structure presen
 
 ![image](docs/zh_CN/images/NanoMQ_state_machine.png)
 
+## MQTT client sends
+
+Use `nng_send_aio()` or `nng_ctx_send()` for MQTT client sockets in NanoMQ and
+its CLI. Avoid `nng_sendmsg()` and `nng_ctx_sendmsg()` on these sockets.
+Check the completed AIO for a returned message even on failure. A rejected
+subscription can still return a SUBACK with a result for each topic.
+
+When the caller needs no reply, `nng_mqtt_send_async()` takes ownership of
+the message on every return path. A zero return means the operation was
+submitted. The completion callback logs failures and releases any reply.
+
 <!-- 
 ## Data Structure
 
