@@ -328,6 +328,29 @@ repeat_ack_with_ping(wire_client *client, uint8_t qos, uint16_t pid)
 static char next_test_client_id = '!';
 
 static void
+test_subscribe_identifier(const char *puburl, const char *url)
+{
+	wire_client pub, sub;
+	uint8_t header, reply[128];
+	const uint8_t single[] = { 0, 1, 2, SUBSCRIPTION_IDENTIFIER, 42,
+		0, 3, 'd', 'u', 'p', 0 };
+	const uint8_t delivery[] = { 0, 3, 'd', 'u', 'p', 2,
+		SUBSCRIPTION_IDENTIFIER, 42, 'o', 'k' };
+
+	wire_open(&pub, puburl, 5, next_test_client_id++);
+	wire_open(&sub, url, 5, next_test_client_id++);
+	wire_send(&sub, 0x82, single, sizeof(single));
+	assert(wire_recv(&sub, &header, reply) == 4 && header == CMD_SUBACK);
+	assert(memcmp(reply, "\0\1\0\0", 4) == 0);
+	publish(&pub, 5, 0, false);
+	assert(wire_recv(&sub, &header, reply) == sizeof(delivery));
+	assert(header == CMD_PUBLISH);
+	assert(memcmp(reply, delivery, sizeof(delivery)) == 0);
+	wire_close(&sub);
+	wire_close(&pub);
+}
+
+static void
 expect_closed(wire_client *client)
 {
 	uint8_t byte;
@@ -339,6 +362,46 @@ expect_closed(wire_client *client)
 	assert(rv == NNG_ECLOSED || rv == NNG_ECONNSHUT ||
 	    rv == NNG_ECONNRESET || rv == NNG_ECONNREFUSED);
 	wire_close(client);
+}
+
+// A rejected update must leave the original QoS 1 subscription usable
+// while the persistent session is offline.
+static void
+test_rejected_resubscribe(const char *url)
+{
+	wire_client pub, sub;
+	uint8_t header, body[128];
+	const uint8_t connect[] = { 0, 4, 'M', 'Q', 'T', 'T', 5, 0, 0, 60,
+		5, SESSION_EXPIRY_INTERVAL, 0, 0, 0, 60, 0, 1, 'i' };
+	uint8_t batch[] = { CMD_PINGREQ, 0, 0x82, 13, 0, 2, 4,
+		SUBSCRIPTION_IDENTIFIER, 1, SUBSCRIPTION_IDENTIFIER, 2,
+		0, 3, 'd', 'u', 'p', 0 };
+
+	wire_open(&pub, url, 5, next_test_client_id++);
+	wire_dial(&sub, url);
+	wire_send(&sub, CMD_CONNECT, connect, sizeof(connect));
+	assert(wire_recv(&sub, &header, body) >= 3 && header == CMD_CONNACK);
+	assert(body[0] == 0 && body[1] == 0);
+	subscribe(&sub, 5, 1);
+	// The final reply must follow the preceding PINGRESP.
+	wire_io(&sub, batch, sizeof(batch), true);
+	assert(wire_recv(&sub, &header, body) == 0 && header == CMD_PINGRESP);
+	assert(wire_recv(&sub, &header, body) == 2 && header == CMD_DISCONNECT);
+	assert(body[0] == PROTOCOL_ERROR && body[1] == 0);
+	expect_closed(&sub);
+
+	publish(&pub, 5, 1, false);
+	expect_ping(&pub); // Wait for fanout before resuming the session.
+	wire_dial(&sub, url);
+	wire_send(&sub, CMD_CONNECT, connect, sizeof(connect));
+	assert(wire_recv(&sub, &header, body) >= 3 && header == CMD_CONNACK);
+	assert(body[0] == 1 && body[1] == 0);
+	ack_publish(&sub, 1, expect_publish(&sub, 5, 1, true));
+	expect_ping(&sub);
+	wire_close(&sub);
+	wire_close(&pub);
+	wire_open(&sub, url, 5, 'i'); // Discard the persistent session.
+	wire_close(&sub);
 }
 
 // Leave a QoS 1 publication pending, then put its ACK after an invalid
@@ -714,6 +777,7 @@ main(void)
 	conf_init_default(cfg);
 	cfg->url = nng_strdup(broker_urls[0]);
 	cfg->parallel = 4;
+	cfg->ipc_internal = false;
 	cfg->qos_duration = 1;
 	cfg->batch_resend = true;
 	if (conf_init_late(cfg) != 0)
@@ -756,7 +820,9 @@ main(void)
 			}
 		}
 	}
+	test_rejected_resubscribe(urls[0]);
 	for (size_t i = 0; i < transports; i++) {
+		test_subscribe_identifier(urls[0], urls[i]);
 		test_packet_rejection(urls[i]);
 		test_session_recovery(urls[i], urls[i]);
 		test_session_recovery(urls[i], urls[(i + 1) % transports]);

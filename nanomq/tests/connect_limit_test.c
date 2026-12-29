@@ -18,11 +18,23 @@
 static atomic_size_t fail_alloc_size;
 static atomic_size_t fail_append_size;
 static atomic_bool fail_conn_param;
+static atomic_bool fail_disconnect;
 static atomic_int failed_allocs;
 
 void *__real_nng_alloc(size_t);
 int __real_nni_msg_append(nng_msg *, const void *, size_t);
 int __real_conn_param_alloc(conn_param **);
+nng_msg *__real_nano_dismsg_composer(reason_code, char *, uint8_t *, property *);
+
+nng_msg *
+__wrap_nano_dismsg_composer(reason_code code, char *reason, uint8_t *ref,
+    property *props)
+{
+	if (atomic_exchange(&fail_disconnect, false)) {
+		return NULL;
+	}
+	return __real_nano_dismsg_composer(code, reason, ref, props);
+}
 
 int
 __wrap_conn_param_alloc(conn_param **param)
@@ -185,11 +197,21 @@ open_session(nng_socket sock, nng_stream_dialer *dialer, nng_aio *aio,
 }
 
 static void
-expect_offline(nng_socket sock)
+expect_offline(nng_socket sock, bool protocol_error)
 {
 	nng_msg *msg;
 	assert(nng_recvmsg(sock, &msg, 0) == 0);
 	assert(nng_msg_cmd_type(msg) == CMD_DISCONNECT_EV);
+	if (protocol_error) {
+		// DISCONNECT completion must not replace the MQTT reason with ECLOSED.
+		char     event[256];
+		uint32_t len;
+		uint8_t *payload = nng_mqtt_msg_get_publish_payload(msg, &len);
+		assert(payload != NULL && len < sizeof(event));
+		memcpy(event, payload, len);
+		event[len] = '\0';
+		assert(strstr(event, "\"reason_code\":\"82\"") != NULL);
+	}
 	// Release the session reference and the notification clone, as broker.c does.
 	conn_param *cparam = nng_msg_get_conn_param(msg);
 	conn_param_free(cparam);
@@ -244,7 +266,7 @@ check_session(nng_socket sock, nng_stream_dialer *dialer, nng_aio *aio,
 	} else {
 		wire_io(stream, aio, over_publish, sizeof(over_publish), true);
 	}
-	expect_offline(sock);
+	expect_offline(sock, false);
 	// The protocol may send a v5 DISCONNECT before closing the connection.
 	nng_stream_close(stream);
 	nng_stream_free(stream);
@@ -255,12 +277,14 @@ check_session(nng_socket sock, nng_stream_dialer *dialer, nng_aio *aio,
 static void
 send_rejected(nng_stream *stream, nng_aio *send, uint8_t *packet, uint8_t code)
 {
-	const uint8_t expected[] = { 0x20, 2, 0, code };
-	size_t        len = code == 0 ? 0 : sizeof(expected);
-	uint8_t       bytes[sizeof(expected) + 1];
-	nng_aio      *reads[sizeof(bytes)];
+	const uint8_t  connack[] = { CMD_CONNACK, 2, 0, code };
+	const uint8_t  disconnect[] = { CMD_DISCONNECT, 2, code, 0 };
+	const uint8_t *expected = packet[0] == CMD_CONNECT ? connack : disconnect;
+	size_t         len = code == 0 ? 0 : sizeof(connack);
+	uint8_t        bytes[sizeof(connack) + 1];
+	nng_aio       *reads[sizeof(bytes)];
 
-	// One byte per read handles short CONNACK writes on TCP and TLS.
+	// One byte per read handles short writes on TCP and TLS.
 	for (size_t i = 0; i <= len; i++) {
 		nng_iov iov = { &bytes[i], 1 };
 		assert(nng_aio_alloc(&reads[i], NULL, NULL) == 0);
@@ -312,8 +336,22 @@ check_packet_validation(nng_socket sock, nng_stream_dialer *dialer, nng_aio *aio
 	for (size_t i = 0; i < sizeof(packets) / sizeof(packets[0]); i++) {
 		nng_stream *stream = open_session(sock, dialer, aio, 4, 12, false);
 		send_rejected(stream, aio, packets[i], 0);
-		expect_offline(sock);
+		expect_offline(sock, true);
 	}
+
+	uint8_t duplicate[] = { 0x82, 11, 0, 1, 4,
+		SUBSCRIPTION_IDENTIFIER, 1, SUBSCRIPTION_IDENTIFIER, 2,
+		0, 1, 't', 0 };
+	nng_stream *stream = open_session(sock, dialer, aio, 5, 14, false);
+	send_rejected(stream, aio, duplicate, PROTOCOL_ERROR);
+	expect_offline(sock, true);
+#ifdef CONNECT_FAULT_INJECTION
+	stream = open_session(sock, dialer, aio, 5, 14, false);
+	atomic_store(&fail_disconnect, true);
+	send_rejected(stream, aio, duplicate, 0);
+	assert(!atomic_load(&fail_disconnect));
+	expect_offline(sock, true);
+#endif
 }
 
 #ifdef CONNECT_FAULT_INJECTION
@@ -368,6 +406,7 @@ check_transport(bool tls, bool ws)
 	conf_init_default(cfg);
 	// The limit covers the fixed header as well as Remaining Length.
 	cfg->max_packet_size = 64;
+	cfg->msq_len = 2; // Exercise disconnect with the inline send queue.
 	assert(conf_init_late(cfg) == 0);
 	nng_socket sock = { .data = cfg };
 	nng_listener listener;

@@ -17,13 +17,36 @@ extern void server_cb(void *);
 
 static unsigned receives;
 static uint32_t received_ctx;
+static bool fail_msg_alloc;
+static conn_param *disconnect_cp;
+static uint8_t disconnect_reason;
 static conn_param *will_cp;
 enum will_mode { NO_WILL, SEND_WILL, FAIL_WILL, TRUNCATE_WILL };
 static enum will_mode encoding;
 
 extern void __real_nng_aio_finish(nng_aio *, int);
+extern int __real_nni_msg_alloc(nng_msg **, size_t);
 extern nng_msg *__real_nano_encode_publish_msg(uint8_t, uint8_t, bool, bool,
     const uint8_t *, uint32_t, property *, const char *, const char *);
+
+int
+__wrap_nni_msg_alloc(nng_msg **msg, size_t size)
+{
+	if (fail_msg_alloc) {
+		fail_msg_alloc = false;
+		return NNG_ENOMEM;
+	}
+	return __real_nni_msg_alloc(msg, size);
+}
+
+void
+__wrap_nng_mqtt_broker_disconnect(nng_msg *msg, uint8_t reason)
+{
+	CHECK(nng_msg_get_pipe(msg).id == 42);
+	CHECK(nng_msg_get_conn_param(msg) == disconnect_cp);
+	CHECK(conn_param_ref(disconnect_cp) == 2);
+	disconnect_reason = reason;
+}
 
 nng_msg *
 __wrap_nano_encode_publish_msg(uint8_t ver, uint8_t qos, bool retain, bool dup,
@@ -159,6 +182,27 @@ main(void)
 		server_cb(&work);
 		CHECK(receives == (errors[i] == NNG_ETIMEDOUT ? 1u : 0u));
 	}
+	// The worker keeps the connection reference until disconnect is submitted.
+	work.state = CLOSE;
+	work.code = PROTOCOL_ERROR;
+	work.ctx.id = 1;
+	CHECK(nng_msg_alloc(&work.msg, 0) == 0);
+	nng_msg_set_pipe(work.msg, (nng_pipe) { .id = 42 });
+	CHECK(conn_param_alloc(&disconnect_cp) == 0);
+	conn_param_clone(disconnect_cp);
+	work.cparam = disconnect_cp;
+	nng_msg_set_conn_param(work.msg, work.cparam);
+	receives = 0;
+	server_cb(&work);
+	CHECK(disconnect_reason == PROTOCOL_ERROR);
+	CHECK(work.state == RECV && work.code == NNG_MQTT_SUCCESS);
+	CHECK(work.msg == NULL && nng_aio_get_msg(work.aio) == NULL);
+	CHECK(work.cparam == NULL && conn_param_ref(disconnect_cp) == 1);
+	CHECK(receives == 1 && received_ctx == work.ctx.id);
+	conn_param_free(disconnect_cp);
+	fail_msg_alloc = true;
+	CHECK(nano_dismsg_composer(PROTOCOL_ERROR, NULL, NULL, NULL) == NULL);
+	CHECK(!fail_msg_alloc);
 	nng_aio_free(work.aio);
 	dbhash_init_pipe_table();
 	dbhash_init_alias_table();

@@ -297,12 +297,16 @@ close_during_delivery(void *arg)
 	conn_param *cp = nng_msg_get_conn_param(msg);
 	CHECK(strcmp((char *) conn_param_get_clientid(cp), "order-first") == 0);
 	CHECK(*(uint8_t *) nng_msg_body(msg) == 7);
-	conn_param_free(cp);
-	nng_msg_free(msg);
-	nng_aio_set_msg(delivery->aio, NULL);
 	create_pipe(delivery->core, delivery->sock, delivery->replacement,
 	    "order-first");
 	CHECK(nni_pipe_id(delivery->replacement->pipe) == id);
+	// A delayed disconnect for the delivered message still belongs to
+	// the retired connection, even though its ID resolves to the new one.
+	nng_mqtt_broker_disconnect(msg, PROTOCOL_ERROR);
+	CHECK(!nni_pipe_is_closed(delivery->replacement->pipe));
+	conn_param_free(cp);
+	nng_msg_free(msg);
+	nng_aio_set_msg(delivery->aio, NULL);
 }
 
 static void

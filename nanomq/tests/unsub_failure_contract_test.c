@@ -279,18 +279,17 @@ check_worker(int decode_rv, int context_rv, int ack_rv, int alloc_oom,
 	check_released();
 	if (expected_code != NNG_MQTT_SUCCESS) {
 		CHECK(work.state == CLOSE && work.code == expected_code);
-		CHECK(work.cparam == NULL && nng_msg_get_conn_param(msg) == NULL);
+		CHECK(work.cparam == cp && nng_msg_get_conn_param(msg) == cp);
 		CHECK(work.msg == msg && nng_aio_get_msg(work.aio) == NULL);
-		CHECK(conn_param_ref(cp) == 1 && send_calls == 0);
+		CHECK(conn_param_ref(cp) == 2 && send_calls == 0);
 	} else {
 		CHECK(work.state == SEND && send_calls == 1);
 		CHECK(work.msg == NULL && nng_aio_get_msg(work.aio) == msg);
 		CHECK(work.cparam == cp && conn_param_ref(cp) == 2);
 		CHECK(*(uint8_t *) nng_msg_header(msg) == CMD_UNSUBACK);
-		// Simulate the SEND state's release after inspecting its ownership.
-		nng_msg_set_conn_param(msg, NULL);
-		conn_param_free(work.cparam);
 	}
+	// Simulate the next state's release after inspecting its ownership.
+	conn_param_free(work.cparam);
 	nng_aio_set_msg(work.aio, NULL);
 	nng_msg_free(msg);
 	nng_aio_free(work.aio);

@@ -403,8 +403,6 @@ server_cb(void *arg)
 				}
 				if (work->sub_pkt)
 					sub_pkt_free(work->sub_pkt);
-				// free conn_param due to clone in protocol layer
-				conn_param_free(work->cparam);
 
 				work->state = CLOSE;
 				nng_aio_finish(work->aio, 0);
@@ -522,10 +520,7 @@ server_cb(void *arg)
 			log_error("unsub_handler [%d]", rv);
 			unsub_pkt_free(work->unsub_pkt);
 			work->unsub_pkt = NULL;
-			// CLOSE owns the message; this reference normally goes to SEND.
-			nng_msg_set_conn_param(work->msg, NULL);
-			conn_param_free(work->cparam);
-			work->cparam = NULL;
+			// CLOSE takes the message and its connection reference.
 			work->state = CLOSE;
 			nng_aio_finish(work->aio, 0);
 			break;
@@ -566,8 +561,6 @@ server_cb(void *arg)
 				free_pub_packet(work->pub_packet);
 				work->pub_packet = NULL;
 				cvector_free(work->pipe_ct->msg_infos);
-				// free conn_param due to clone in protocol layer
-				conn_param_free(work->cparam);
 				nng_aio_finish(work->aio, 0);
 				break;
 			}
@@ -866,14 +859,11 @@ server_cb(void *arg)
 		break;
 	case CLOSE:
 		log_debug(" CLOSE ^^^^ ctx%d ^^^^", work->ctx.id);
-		smsg = nano_dismsg_composer(work->code, NULL, NULL, NULL);
+		nng_mqtt_broker_disconnect(work->msg, work->code);
+		conn_param_free(work->cparam);
+		work->cparam = NULL;
 		nng_msg_free(work->msg);
-		work->msg = smsg;
-		// compose a disconnect msg
-		nng_aio_set_prov_data(work->aio, &work->pid.id);
-		// clone for sending connect event notification
-		nng_aio_set_msg(work->aio, work->msg);
-		nng_ctx_send(work->ctx, work->aio);
+		work->msg = NULL;
 
 		// clear reason code
 		work->code = NNG_MQTT_SUCCESS;
@@ -1056,7 +1046,7 @@ broker_release_test_worker(nano_work *work)
 		free_pub_packet(work->pub_packet);
 		cvector_free(work->pipe_ct->msg_infos);
 	} else if (work->state == CLOSE) {
-		// The error path already released the connection and packet.
+		conn_param_free(work->cparam);
 		nng_msg_free(work->msg);
 	}
 	nng_msg_free(pending);

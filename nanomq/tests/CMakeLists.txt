@@ -9,7 +9,7 @@ if(NANOMQ_TESTS AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT BUILD_SHARED_LIBS
     endforeach()
     nanomq_test(broker_recv_error_test)
     set_property(TARGET broker_recv_error_test APPEND_STRING PROPERTY
-        LINK_FLAGS " -Wl,--wrap=nng_ctx_recv,--wrap=nng_aio_finish,--wrap=nano_encode_publish_msg")
+        LINK_FLAGS " -Wl,--wrap=nng_ctx_recv,--wrap=nng_aio_finish,--wrap=nano_encode_publish_msg,--wrap=nni_msg_alloc,--wrap=nng_mqtt_broker_disconnect")
     # GNU-compatible linker wrapping keeps fault injection out of production.
     nanomq_test(unsub_failure_contract_test)
     foreach(unsub_symbol decode_unsub_msg unsub_ctx_handle bridge_sub_handler
@@ -132,7 +132,7 @@ if(NANOMQ_TESTS)
             CONNECT_FAULT_INJECTION)
         set_property(TARGET connect_alloc_failure_test PROPERTY C_STANDARD 11)
         set_property(TARGET connect_alloc_failure_test APPEND_STRING PROPERTY
-            LINK_FLAGS " -Wl,--wrap=nng_alloc -Wl,--wrap=nni_msg_append -Wl,--wrap=conn_param_alloc")
+            LINK_FLAGS " -Wl,--wrap=nng_alloc,--wrap=nni_msg_append,--wrap=conn_param_alloc,--wrap=nano_dismsg_composer")
         add_test(NAME nanomq.connect_alloc_failure_test
             COMMAND connect_alloc_failure_test)
         list(APPEND connect_limit_targets connect_alloc_failure_test)
