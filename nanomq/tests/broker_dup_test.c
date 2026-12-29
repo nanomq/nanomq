@@ -427,12 +427,12 @@ wait_delayed_send(void)
 
 enum disconnect_mode {
 	NORMAL_REPLY, DELAY_REPLY, TIMEOUT_REPLY, RESUME_PENDING,
-	FULL_QUEUE, ALLOC_FAILURE, ZERO_EXPIRY
+	FULL_QUEUE, ALLOC_FAILURE, ZERO_EXPIRY, SEND_FAILURE, CLIENT_DISCONNECT
 };
 
-// Only RESUME_PENDING keeps the old write alive across reconnect.
+// Return a blocked write when the reconnect must drain the old queue.
 static nng_aio *
-reject_update(wire_client *pub, wire_client *sub, char id,
+disconnect_subscriber(wire_client *pub, wire_client *sub, char id,
     enum disconnect_mode mode)
 {
 	bool immediate = mode == NORMAL_REPLY || mode == ZERO_EXPIRY;
@@ -443,16 +443,29 @@ reject_update(wire_client *pub, wire_client *sub, char id,
 
 #ifdef DELAY_DISCONNECT
 	nng_pipe pipe = { .id = nanomq_siphash_32(&id, 1, NULL) };
-	if (mode == FULL_QUEUE || mode == ALLOC_FAILURE) {
-		// Hold PINGRESP to fill one or both slots before the rejection.
+	if (mode == FULL_QUEUE || mode == ALLOC_FAILURE ||
+	    mode == SEND_FAILURE || mode == CLIENT_DISCONNECT) {
+		// Hold PINGRESP so the transport has not stored the publications.
 		atomic_store(&pause_reply, CMD_PINGRESP);
 		wire_io(sub, batch, 2, true);
 		nng_aio *send = wait_delayed_send();
 		publish(pub, 5, 1, false);
-		if (mode == FULL_QUEUE) {
+		if (mode != ALLOC_FAILURE) {
 			publish(pub, 5, 2, false);
 		}
 		expect_ping(pub);
+		if (mode == CLIENT_DISCONNECT) {
+			uint8_t packet[] = { CMD_DISCONNECT, 0 };
+			expect_closed_after(sub, packet, sizeof(packet));
+			assert(nng_pipe_status(pipe));
+			return send;
+		}
+		if (mode == SEND_FAILURE) {
+			nng_aio_finish(send, NNG_ECLOSED);
+			expect_closed(sub);
+			assert(nng_pipe_status(pipe));
+			return NULL;
+		}
 		atomic_store(&fail_disconnect, mode == ALLOC_FAILURE);
 		expect_closed_after(sub, batch + 2, sizeof(batch) - 2);
 		assert(nng_pipe_status(pipe) && !atomic_load(&fail_disconnect));
@@ -507,16 +520,16 @@ reject_update(wire_client *pub, wire_client *sub, char id,
 	return NULL;
 }
 
-// A rejected update must leave the original subscription usable during
-// the final write and while the persistent session is offline.
+// Both ordinary closes and rejected updates must retain queued deliveries.
 static void
-test_rejected_resubscribe(const char *url, enum disconnect_mode mode)
+test_session_handoff(const char *url, enum disconnect_mode mode)
 {
 	wire_client pub, sub;
 	uint8_t header, body[128];
 	char id = 'i' + mode;
 	bool resume = mode != TIMEOUT_REPLY && mode != ZERO_EXPIRY;
-	bool qos2 = mode == DELAY_REPLY || mode == FULL_QUEUE;
+	bool qos2 = mode == DELAY_REPLY || mode == FULL_QUEUE ||
+	    mode == SEND_FAILURE || mode == CLIENT_DISCONNECT;
 	uint8_t expiry = mode == TIMEOUT_REPLY ? 1 : mode == ZERO_EXPIRY ? 0 : 60;
 	// Clean Start discards a previous session. A nonzero expiry must still
 	// preserve this new session, including deliveries pending at disconnect.
@@ -530,7 +543,7 @@ test_rejected_resubscribe(const char *url, enum disconnect_mode mode)
 	assert(wire_recv(&sub, &header, body) >= 3 && header == CMD_CONNACK);
 	assert(body[0] == 0 && body[1] == 0);
 	subscribe(&sub, 5, qos2 ? 2 : 1);
-	nng_aio *pending = reject_update(&pub, &sub, id, mode);
+	nng_aio *pending = disconnect_subscriber(&pub, &sub, id, mode);
 
 	connect[7] = 0; // Always request resumption.
 	wire_dial(&sub, url);
@@ -562,6 +575,97 @@ test_rejected_resubscribe(const char *url, enum disconnect_mode mode)
 	wire_open(&sub, url, 5, id); // Discard the persistent session.
 	wire_close(&sub);
 }
+
+#ifdef DELAY_DISCONNECT
+static void
+open_session(wire_client *client, const char *url, char id, bool clean,
+    uint8_t expiry, int will_delay, bool present)
+{
+	uint8_t connect[] = { 0, 4, 'M', 'Q', 'T', 'T', 5, clean ? 2 : 0, 0, 60,
+		5, SESSION_EXPIRY_INTERVAL, 0, 0, 0, expiry, 0, 1, id,
+		5, WILL_DELAY_INTERVAL, 0, 0, 0, (uint8_t) will_delay,
+		0, 3, 'd', 'u', 'p', 0, 2, 'o', 'k' };
+	size_t len = 19;
+	if (will_delay >= 0) {
+		connect[7] |= 4;
+		len = sizeof(connect);
+		if (will_delay == 0) {
+			connect[19] = 0; // No Will properties
+			memmove(connect + 20, connect + 25, 9);
+			len -= 5;
+		}
+	}
+	uint8_t header, body[128];
+	wire_dial(client, url);
+	wire_send(client, CMD_CONNECT, connect, len);
+	assert(wire_recv(client, &header, body) >= 3 && header == CMD_CONNACK);
+	assert(body[0] == present && body[1] == 0);
+}
+
+static void
+test_session_will(const char *url)
+{
+	wire_client watch, client;
+	wire_open(&watch, url, 5, 'W');
+	subscribe(&watch, 5, 0);
+
+	// A zero-delay Will is due on disconnect, before the session expires.
+	open_session(&client, url, 'A', true, 1, 0, false);
+	wire_close(&client);
+	nng_aio_set_timeout(watch.aio, 800);
+	expect_publish(&watch, 5, 0, false);
+	nng_aio_set_timeout(watch.aio, 5000);
+
+	// Resuming before the deadline cancels a delayed Will.
+	open_session(&client, url, 'B', true, 60, 1, false);
+	wire_close(&client);
+	open_session(&client, url, 'B', false, 0, -1, true);
+	nng_msleep(1200);
+	expect_ping(&watch); // Neither A nor B should have sent another Will.
+	wire_close(&client);
+	open_session(&client, url, 'A', false, 0, -1, false);
+	wire_close(&client);
+
+	// A Will delay is relative to disconnect, not the time of CONNECT.
+	// Publishing it must not retire the persistent session.
+	open_session(&client, url, 'C', true, 60, 1, false);
+	nng_msleep(1100);
+	nng_time start = nng_clock();
+	wire_close(&client);
+	expect_publish(&watch, 5, 0, false);
+	assert(nng_clock() - start >= 900);
+	open_session(&client, url, 'C', false, 0, -1, true);
+	wire_close(&client);
+	wire_close(&watch);
+}
+
+static void
+test_zero_expiry(const char *url)
+{
+	wire_client pub, sub;
+	wire_open(&pub, url, 5, 'P');
+	open_session(&sub, url, 'Z', false, 0, -1, false);
+	subscribe(&sub, 5, 1);
+	publish(&pub, 5, 1, false);
+	expect_publish(&sub, 5, 1, false);
+	wire_close(&sub); // Disconnect without acknowledging the publication.
+	wire_close(&pub);
+
+	nng_pipe pipe = { .id = nanomq_siphash_32("Z", 1, NULL) };
+	nng_time deadline = nng_clock() + 3000;
+	conn_param *cp;
+	while ((cp = nng_pipe_cparam(pipe)) != NULL) {
+		conn_param_free(cp);
+		assert(nng_clock() < deadline);
+		nng_msleep(5);
+	}
+	open_session(&sub, url, 'Z', true, 0, -1, false);
+	subscribe(&sub, 5, 1);
+	nng_msleep(1800); // First resend check is 1.5 * qos_duration.
+	expect_ping(&sub); // No stale retransmission ahead of PINGRESP.
+	wire_close(&sub);
+}
+#endif
 
 // Leave a QoS 1 publication pending, then put its ACK after an invalid
 // subscription in the same frame. Only a later valid ACK may retire it.
@@ -959,6 +1063,7 @@ main(int argc, char **argv)
 	cfg->parallel = 4;
 	if (handoff) {
 		cfg->msq_len = 2;
+		cfg->websocket.mount_point = nng_strdup("tenant");
 	}
 	cfg->ipc_internal = false;
 	cfg->qos_duration = 1;
@@ -993,11 +1098,15 @@ main(int argc, char **argv)
 	}
 #ifdef DELAY_DISCONNECT
 	if (handoff) {
-		test_rejected_resubscribe(urls[0], FULL_QUEUE);
-		test_rejected_resubscribe(urls[0], ALLOC_FAILURE);
-		test_rejected_resubscribe(urls[0], DELAY_REPLY);
-		test_rejected_resubscribe(urls[0], ZERO_EXPIRY);
-		test_rejected_resubscribe(urls[0], RESUME_PENDING);
+		test_session_will(urls[0]);
+		test_zero_expiry(urls[0]);
+		test_session_handoff(urls[0], SEND_FAILURE);
+		test_session_handoff(urls[1], CLIENT_DISCONNECT);
+		test_session_handoff(urls[0], FULL_QUEUE);
+		test_session_handoff(urls[0], ALLOC_FAILURE);
+		test_session_handoff(urls[0], DELAY_REPLY);
+		test_session_handoff(urls[0], ZERO_EXPIRY);
+		test_session_handoff(urls[0], RESUME_PENDING);
 		stop_broker(broker, NULL, 0, dbdir);
 		return 0;
 	}
@@ -1013,10 +1122,10 @@ main(int argc, char **argv)
 			}
 		}
 	}
-	test_rejected_resubscribe(urls[0], NORMAL_REPLY);
+	test_session_handoff(urls[0], NORMAL_REPLY);
 #ifdef DELAY_DISCONNECT
-	test_rejected_resubscribe(urls[0], DELAY_REPLY);
-	test_rejected_resubscribe(urls[0], TIMEOUT_REPLY);
+	test_session_handoff(urls[0], DELAY_REPLY);
+	test_session_handoff(urls[0], TIMEOUT_REPLY);
 #endif
 	for (size_t i = 0; i < transports; i++) {
 		test_subscribe_identifier(urls[0], urls[i]);
