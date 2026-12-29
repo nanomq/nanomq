@@ -9,7 +9,7 @@ if(NANOMQ_TESTS AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT BUILD_SHARED_LIBS
     endforeach()
     nanomq_test(broker_recv_error_test)
     set_property(TARGET broker_recv_error_test APPEND_STRING PROPERTY
-        LINK_FLAGS " -Wl,--wrap=nng_ctx_recv,--wrap=nng_aio_finish,--wrap=nano_encode_publish_msg,--wrap=nni_msg_alloc,--wrap=nng_mqtt_broker_disconnect")
+        LINK_FLAGS " -Wl,--wrap=nng_ctx_recv,--wrap=nng_aio_finish,--wrap=nano_encode_publish_msg,--wrap=nni_msg_alloc,--wrap=nng_zalloc,--wrap=nng_mqtt_broker_disconnect")
     # GNU-compatible linker wrapping keeps fault injection out of production.
     nanomq_test(unsub_failure_contract_test)
     foreach(unsub_symbol decode_unsub_msg unsub_ctx_handle bridge_sub_handler
@@ -56,6 +56,21 @@ if(NANOMQ_TESTS)
     target_include_directories(broker_dup_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../../nng/src")
     target_compile_definitions(broker_dup_test PRIVATE
         NANOMQ_TEST_CERT_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../../etc/certs")
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT BUILD_SHARED_LIBS)
+        target_compile_definitions(broker_dup_test PRIVATE DELAY_DISCONNECT)
+        set_property(TARGET broker_dup_test PROPERTY C_STANDARD 11)
+        set_property(TARGET broker_dup_test APPEND_STRING PROPERTY
+            LINK_FLAGS " -Wl,--wrap=nni_pipe_send,--wrap=nano_dismsg_composer")
+        set(handoff_command broker_dup_test --session-handoff)
+        set(handoff_properties RUN_SERIAL TRUE SKIP_RETURN_CODE 77 TIMEOUT 60)
+        add_test(NAME nanomq.broker_session_handoff_test COMMAND ${handoff_command})
+        set_tests_properties(nanomq.broker_session_handoff_test PROPERTIES ${handoff_properties})
+        if(NNG_ENABLE_SQLITE)
+            add_test(NAME nanomq.broker_session_handoff_sqlite_test COMMAND ${handoff_command})
+            set_tests_properties(nanomq.broker_session_handoff_sqlite_test PROPERTIES
+                ${handoff_properties} ENVIRONMENT "NANOMQ_ACK_TEST_SQLITE=1")
+        endif()
+    endif()
     set_tests_properties(nanomq.broker_dup_test PROPERTIES
         RUN_SERIAL TRUE SKIP_RETURN_CODE 77 TIMEOUT 240)
 endif()

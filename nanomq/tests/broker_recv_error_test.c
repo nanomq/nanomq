@@ -18,6 +18,7 @@ extern void server_cb(void *);
 static unsigned receives;
 static uint32_t received_ctx;
 static bool fail_msg_alloc;
+static bool fail_sub_alloc;
 static conn_param *disconnect_cp;
 static uint8_t disconnect_reason;
 static conn_param *will_cp;
@@ -26,8 +27,19 @@ static enum will_mode encoding;
 
 extern void __real_nng_aio_finish(nng_aio *, int);
 extern int __real_nni_msg_alloc(nng_msg **, size_t);
+extern void *__real_nng_zalloc(size_t);
 extern nng_msg *__real_nano_encode_publish_msg(uint8_t, uint8_t, bool, bool,
     const uint8_t *, uint32_t, property *, const char *, const char *);
+
+void *
+__wrap_nng_zalloc(size_t size)
+{
+	if (fail_sub_alloc && size == sizeof(packet_subscribe)) {
+		fail_sub_alloc = false;
+		return NULL;
+	}
+	return __real_nng_zalloc(size);
+}
 
 int
 __wrap_nni_msg_alloc(nng_msg **msg, size_t size)
@@ -199,6 +211,23 @@ main(void)
 	CHECK(work.msg == NULL && nng_aio_get_msg(work.aio) == NULL);
 	CHECK(work.cparam == NULL && conn_param_ref(disconnect_cp) == 1);
 	CHECK(receives == 1 && received_ctx == work.ctx.id);
+	// A failed SUBSCRIBE allocation follows the same CLOSE ownership path.
+	nng_msg *sub;
+	CHECK(nng_msg_alloc(&sub, 0) == 0);
+	nng_msg_set_cmd_type(sub, CMD_SUBSCRIBE);
+	nng_msg_set_pipe(sub, (nng_pipe) { .id = 42 });
+	conn_param_clone(disconnect_cp);
+	nng_msg_set_conn_param(sub, disconnect_cp);
+	nng_aio_set_msg(work.aio, sub);
+	nng_aio_finish(work.aio, 0);
+	nng_aio_wait(work.aio);
+	fail_sub_alloc = true;
+	server_cb(&work);
+	nng_aio_wait(work.aio);
+	CHECK(!fail_sub_alloc && work.state == CLOSE && work.msg == sub);
+	server_cb(&work);
+	CHECK(disconnect_reason == UNSPECIFIED_ERROR && work.state == RECV);
+	CHECK(work.cparam == NULL && conn_param_ref(disconnect_cp) == 1);
 	conn_param_free(disconnect_cp);
 	fail_msg_alloc = true;
 	CHECK(nano_dismsg_composer(PROTOCOL_ERROR, NULL, NULL, NULL) == NULL);

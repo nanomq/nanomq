@@ -351,56 +351,215 @@ test_subscribe_identifier(const char *puburl, const char *url)
 }
 
 static void
-expect_closed(wire_client *client)
+expect_closed_after(wire_client *client, uint8_t *packet, size_t len)
 {
 	uint8_t byte;
 	nng_iov iov = { &byte, 1 };
-	assert(nng_aio_set_iov(client->aio, 1, &iov) == 0);
-	nng_stream_recv(client->stream, client->aio);
-	nng_aio_wait(client->aio);
-	int rv = nng_aio_result(client->aio);
+	nng_aio *recv;
+	assert(nng_aio_alloc(&recv, NULL, NULL) == 0);
+	nng_aio_set_timeout(recv, 5000);
+	assert(nng_aio_set_iov(recv, 1, &iov) == 0);
+	// Post the read before a rejection can close a WebSocket stream.
+	nng_stream_recv(client->stream, recv);
+	if (len != 0) {
+		wire_io(client, packet, len, true);
+	}
+	nng_aio_wait(recv);
+	int rv = nng_aio_result(recv);
+	nng_aio_free(recv);
 	assert(rv == NNG_ECLOSED || rv == NNG_ECONNSHUT ||
 	    rv == NNG_ECONNRESET || rv == NNG_ECONNREFUSED);
 	wire_close(client);
 }
 
-// A rejected update must leave the original QoS 1 subscription usable
-// while the persistent session is offline.
 static void
-test_rejected_resubscribe(const char *url)
+expect_closed(wire_client *client)
 {
-	wire_client pub, sub;
+	expect_closed_after(client, NULL, 0);
+}
+
+#ifdef DELAY_DISCONNECT
+#include <stdatomic.h>
+
+static atomic_uchar pause_reply;
+static atomic_bool fail_disconnect;
+static _Atomic(nng_aio *) delayed_send;
+extern void __real_nni_pipe_send(nni_pipe *, nng_aio *);
+extern nng_msg *__real_nano_dismsg_composer(
+    reason_code, char *, uint8_t *, property *);
+
+nng_msg *
+__wrap_nano_dismsg_composer(
+    reason_code code, char *reason, uint8_t *ref, property *props)
+{
+	if (atomic_exchange(&fail_disconnect, false)) {
+		return NULL;
+	}
+	return __real_nano_dismsg_composer(code, reason, ref, props);
+}
+
+// Stand in for a transport with a blocked final write. All PUBLISHes
+// still use the real transport and its session database.
+void
+__wrap_nni_pipe_send(nni_pipe *pipe, nng_aio *aio)
+{
+	uint8_t type = nng_msg_get_type(nng_aio_get_msg(aio));
+	if (type != 0 && atomic_compare_exchange_strong(&pause_reply, &type, 0)) {
+		assert(nng_aio_begin(aio));
+		atomic_store(&delayed_send, aio);
+		return;
+	}
+	__real_nni_pipe_send(pipe, aio);
+}
+
+static nng_aio *
+wait_delayed_send(void)
+{
+	nng_time deadline = nng_clock() + 1000;
+	while (atomic_load(&delayed_send) == NULL && nng_clock() < deadline) {
+		nng_msleep(1);
+	}
+	nng_aio *send = atomic_exchange(&delayed_send, NULL);
+	assert(send != NULL);
+	return send;
+}
+#endif
+
+enum disconnect_mode {
+	NORMAL_REPLY, DELAY_REPLY, TIMEOUT_REPLY, RESUME_PENDING,
+	FULL_QUEUE, ALLOC_FAILURE, ZERO_EXPIRY
+};
+
+// Only RESUME_PENDING keeps the old write alive across reconnect.
+static nng_aio *
+reject_update(wire_client *pub, wire_client *sub, char id,
+    enum disconnect_mode mode)
+{
+	bool immediate = mode == NORMAL_REPLY || mode == ZERO_EXPIRY;
 	uint8_t header, body[128];
-	const uint8_t connect[] = { 0, 4, 'M', 'Q', 'T', 'T', 5, 0, 0, 60,
-		5, SESSION_EXPIRY_INTERVAL, 0, 0, 0, 60, 0, 1, 'i' };
 	uint8_t batch[] = { CMD_PINGREQ, 0, 0x82, 13, 0, 2, 4,
 		SUBSCRIPTION_IDENTIFIER, 1, SUBSCRIPTION_IDENTIFIER, 2,
 		0, 3, 'd', 'u', 'p', 0 };
+
+#ifdef DELAY_DISCONNECT
+	nng_pipe pipe = { .id = nanomq_siphash_32(&id, 1, NULL) };
+	if (mode == FULL_QUEUE || mode == ALLOC_FAILURE) {
+		// Hold PINGRESP to fill one or both slots before the rejection.
+		atomic_store(&pause_reply, CMD_PINGRESP);
+		wire_io(sub, batch, 2, true);
+		nng_aio *send = wait_delayed_send();
+		publish(pub, 5, 1, false);
+		if (mode == FULL_QUEUE) {
+			publish(pub, 5, 2, false);
+		}
+		expect_ping(pub);
+		atomic_store(&fail_disconnect, mode == ALLOC_FAILURE);
+		expect_closed_after(sub, batch + 2, sizeof(batch) - 2);
+		assert(nng_pipe_status(pipe) && !atomic_load(&fail_disconnect));
+		nng_aio_finish(send, NNG_ECLOSED);
+		return NULL;
+	}
+	if (!immediate) {
+		atomic_store(&pause_reply, CMD_DISCONNECT);
+	}
+#else
+	(void) id;
+#endif
+	// The final reply must follow the preceding PINGRESP.
+	wire_io(sub, batch, sizeof(batch), true);
+	assert(wire_recv(sub, &header, body) == 0 && header == CMD_PINGRESP);
+	if (immediate) {
+		assert(wire_recv(sub, &header, body) == 2 && header == CMD_DISCONNECT);
+		assert(body[0] == PROTOCOL_ERROR && body[1] == 0);
+		expect_closed(sub);
+		publish(pub, 5, 1, false);
+		expect_ping(pub);
+		return NULL;
+	}
+#ifdef DELAY_DISCONNECT
+	nng_aio *send = wait_delayed_send();
+	assert(!nng_pipe_status(pipe));
+	if (mode == DELAY_REPLY) {
+		for (uint8_t qos = 0; qos <= 2; qos++) {
+			publish(pub, 5, qos, false);
+		}
+		expect_ping(pub); // Fanout finished while the write was pending.
+		assert(!nng_pipe_status(pipe));
+		nng_aio_finish(send, NNG_ECLOSED);
+		expect_closed(sub);
+		return NULL;
+	}
+	expect_closed(sub); // Only the broker timer can close it.
+	assert(nng_pipe_status(pipe));
+	if (mode == RESUME_PENDING) {
+		// The old write must not own this offline delivery.
+		publish(pub, 5, 1, false);
+		expect_ping(pub);
+		return send;
+	}
+	nng_aio_finish(send, NNG_ECLOSED);
+	nng_time deadline = nng_clock() + 5000;
+	while (nng_pipe_status(pipe) && nng_clock() < deadline) {
+		nng_msleep(10);
+	}
+	assert(!nng_pipe_status(pipe));
+#endif
+	return NULL;
+}
+
+// A rejected update must leave the original subscription usable during
+// the final write and while the persistent session is offline.
+static void
+test_rejected_resubscribe(const char *url, enum disconnect_mode mode)
+{
+	wire_client pub, sub;
+	uint8_t header, body[128];
+	char id = 'i' + mode;
+	bool resume = mode != TIMEOUT_REPLY && mode != ZERO_EXPIRY;
+	bool qos2 = mode == DELAY_REPLY || mode == FULL_QUEUE;
+	uint8_t expiry = mode == TIMEOUT_REPLY ? 1 : mode == ZERO_EXPIRY ? 0 : 60;
+	// Clean Start discards a previous session. A nonzero expiry must still
+	// preserve this new session, including deliveries pending at disconnect.
+	uint8_t connect[] = { 0, 4, 'M', 'Q', 'T', 'T', 5,
+		mode == DELAY_REPLY ? 2 : 0, 0, 0,
+		5, SESSION_EXPIRY_INTERVAL, 0, 0, 0, expiry, 0, 1, id };
 
 	wire_open(&pub, url, 5, next_test_client_id++);
 	wire_dial(&sub, url);
 	wire_send(&sub, CMD_CONNECT, connect, sizeof(connect));
 	assert(wire_recv(&sub, &header, body) >= 3 && header == CMD_CONNACK);
 	assert(body[0] == 0 && body[1] == 0);
-	subscribe(&sub, 5, 1);
-	// The final reply must follow the preceding PINGRESP.
-	wire_io(&sub, batch, sizeof(batch), true);
-	assert(wire_recv(&sub, &header, body) == 0 && header == CMD_PINGRESP);
-	assert(wire_recv(&sub, &header, body) == 2 && header == CMD_DISCONNECT);
-	assert(body[0] == PROTOCOL_ERROR && body[1] == 0);
-	expect_closed(&sub);
+	subscribe(&sub, 5, qos2 ? 2 : 1);
+	nng_aio *pending = reject_update(&pub, &sub, id, mode);
 
-	publish(&pub, 5, 1, false);
-	expect_ping(&pub); // Wait for fanout before resuming the session.
+	connect[7] = 0; // Always request resumption.
 	wire_dial(&sub, url);
 	wire_send(&sub, CMD_CONNECT, connect, sizeof(connect));
 	assert(wire_recv(&sub, &header, body) >= 3 && header == CMD_CONNACK);
-	assert(body[0] == 1 && body[1] == 0);
-	ack_publish(&sub, 1, expect_publish(&sub, 5, 1, true));
+	assert(body[0] == resume && body[1] == 0);
+	if (pending != NULL) {
+		nng_aio_finish(pending, NNG_ECLOSED);
+	}
+	if (resume) {
+		ack_publish(&sub, 1, expect_publish(&sub, 5, 1, true));
+	}
+	if (qos2) {
+		ack_publish(&sub, 2, expect_publish(&sub, 5, 2, true));
+	}
 	expect_ping(&sub);
 	wire_close(&sub);
 	wire_close(&pub);
-	wire_open(&sub, url, 5, 'i'); // Discard the persistent session.
+	if (mode == RESUME_PENDING) {
+		// Leave this session cached. Shutdown must not wait for expiry.
+		nng_pipe pipe = { .id = nanomq_siphash_32(&id, 1, NULL) };
+		nng_time deadline = nng_clock() + 5000;
+		while (!nng_pipe_status(pipe) && nng_clock() < deadline) {
+			nng_msleep(1);
+		}
+		assert(nng_pipe_status(pipe));
+		return;
+	}
+	wire_open(&sub, url, 5, id); // Discard the persistent session.
 	wire_close(&sub);
 }
 
@@ -441,8 +600,7 @@ test_session_recovery(const char *url, const char *resume_url)
 	publish(&pub, 4, 1, false);
 	uint16_t pid = expect_publish(&sub, 4, 1, false);
 	uint8_t rejected[] = { 0x82, 2, 0, 2, 0x40, 2, pid >> 8, pid & 0xff };
-	wire_io(&sub, rejected, sizeof(rejected), true);
-	expect_closed(&sub);
+	expect_closed_after(&sub, rejected, sizeof(rejected));
 	// Both lookups use the same pipe ID, even across a transport change.
 	nng_pipe cached = { .id = nanomq_siphash_32("r", 1, NULL) };
 	conn_param *before = nng_pipe_cparam(cached);
@@ -736,9 +894,31 @@ test_quota_boundary(const char *url)
 	printf("PASS quota=1/drop/recovery %s MQTT 5\n", url);
 }
 
-int
-main(void)
+#define ACK_TEST_DB_DIR "/tmp/nanomq-ack-test-XXXXXX"
+
+static void
+stop_broker(nng_thread *broker, wire_client *pending, size_t count,
+    const char *dbdir)
 {
+	broker_stop_for_test();
+	nng_thread_destroy(broker);
+	for (size_t i = 0; i < count; i++) {
+		wire_close(&pending[i]);
+	}
+	// Wait for pipe stop/fini, including cancellation of receive AIOs.
+	nni_reap_drain();
+	if (getenv("NANOMQ_ACK_TEST_SQLITE") != NULL) {
+		char path[sizeof(ACK_TEST_DB_DIR "/nano_qos_db.db")];
+		snprintf(path, sizeof(path), "%s/nano_qos_db.db", dbdir);
+		remove(path);
+		remove(dbdir);
+	}
+}
+
+int
+main(int argc, char **argv)
+{
+	bool handoff = argc > 1 && strcmp(argv[1], "--session-handoff") == 0;
 	setvbuf(stdout, NULL, _IOLBF, 0);
 	if (!test_env_allows_network_binds()) {
 		fprintf(stderr, "skip: listening sockets unavailable\n");
@@ -777,12 +957,15 @@ main(void)
 	conf_init_default(cfg);
 	cfg->url = nng_strdup(broker_urls[0]);
 	cfg->parallel = 4;
+	if (handoff) {
+		cfg->msq_len = 2;
+	}
 	cfg->ipc_internal = false;
 	cfg->qos_duration = 1;
 	cfg->batch_resend = true;
 	if (conf_init_late(cfg) != 0)
 		abort();
-	char dbdir[] = "/tmp/nanomq-ack-test-XXXXXX";
+	char dbdir[] = ACK_TEST_DB_DIR;
 	if (getenv("NANOMQ_ACK_TEST_SQLITE") != NULL) {
 		assert(mkdtemp(dbdir) != NULL);
 		cfg->sqlite.enable = true;
@@ -804,11 +987,21 @@ main(void)
 		nng_stream_listener_free(reserved[i]);
 	}
 	nng_thread *broker;
-	assert(nng_thread_create(
-	    &broker, (void *) broker_start_with_conf, cfg) == 0);
+	assert(nng_thread_create(&broker, test_broker_start, cfg) == 0);
 	for (size_t i = 0; i < transports; i++) {
 		assert(test_env_wait_for_tcp_listener(ports[i], 5000));
 	}
+#ifdef DELAY_DISCONNECT
+	if (handoff) {
+		test_rejected_resubscribe(urls[0], FULL_QUEUE);
+		test_rejected_resubscribe(urls[0], ALLOC_FAILURE);
+		test_rejected_resubscribe(urls[0], DELAY_REPLY);
+		test_rejected_resubscribe(urls[0], ZERO_EXPIRY);
+		test_rejected_resubscribe(urls[0], RESUME_PENDING);
+		stop_broker(broker, NULL, 0, dbdir);
+		return 0;
+	}
+#endif
 	for (size_t i = 0; getenv("NANOMQ_ACK_FILTER_ONLY") == NULL && i < transports; i++) {
 		for (uint8_t pubver = 4; pubver <= 5; pubver++) {
 			for (uint8_t subver = 4; subver <= 5; subver++) {
@@ -820,7 +1013,11 @@ main(void)
 			}
 		}
 	}
-	test_rejected_resubscribe(urls[0]);
+	test_rejected_resubscribe(urls[0], NORMAL_REPLY);
+#ifdef DELAY_DISCONNECT
+	test_rejected_resubscribe(urls[0], DELAY_REPLY);
+	test_rejected_resubscribe(urls[0], TIMEOUT_REPLY);
+#endif
 	for (size_t i = 0; i < transports; i++) {
 		test_subscribe_identifier(urls[0], urls[i]);
 		test_packet_rejection(urls[i]);
@@ -849,13 +1046,7 @@ main(void)
 		repeat_ack(&pending[i], 1, 65535);
 		expect_ping(&pending[i]);
 	}
-	broker_stop_for_test();
-	nng_thread_destroy(broker);
-	for (size_t i = 0; i < transports; i++) {
-		wire_close(&pending[i]);
-	}
-	// Wait for pipe stop/fini, including cancellation of its receive AIO.
-	nni_reap_drain();
+	stop_broker(broker, pending, transports, dbdir);
 	for (size_t i = 0; i < transports; i++) {
 		assert(conn_param_ref(observed[i]) == 1);
 		conn_param_free(observed[i]);

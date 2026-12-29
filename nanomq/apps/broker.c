@@ -385,11 +385,10 @@ server_cb(void *arg)
 			smsg = work->msg;
 			work->msg_ret = NULL;
 
-			if ((work->sub_pkt = nng_alloc(sizeof(packet_subscribe))) == NULL)
-				log_error("nng_alloc");
-			memset(work->sub_pkt, '\0', sizeof(packet_subscribe));
-
-			if ((rv = decode_sub_msg(work)) != 0 ||
+			work->sub_pkt = nng_zalloc(sizeof(*work->sub_pkt));
+			if (work->sub_pkt == NULL) {
+				work->code = UNSPECIFIED_ERROR;
+			} else if ((rv = decode_sub_msg(work)) != 0 ||
 			    (rv = sub_ctx_handle(work)) != 0) {
 				work->code = rv;
 				log_error("sub_handler: [%d]", rv);
