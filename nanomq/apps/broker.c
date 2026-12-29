@@ -523,7 +523,13 @@ server_cb(void *arg)
 			work->state = CLOSE;
 			nng_aio_finish(work->aio, 0);
 			break;
-		} else if (work->flag == CMD_PUBLISH) {
+		} else if (work->flag == CMD_PUBLISH || work->flag == CMD_LASTWILL) {
+			if (work->flag == CMD_LASTWILL) {
+				// A cached session's Will is already mounted at CONNECT.
+				// Publish it without tearing down its subscriptions.
+				work->state = END;
+				work->flag = CMD_PUBLISH;
+			}
 			// Set V4/V5 flag for publish msg
 			if (work->proto_ver == MQTT_PROTOCOL_VERSION_v5) {
 				nng_msg_set_cmd_type(msg, CMD_PUBLISH_V5);
@@ -550,7 +556,7 @@ server_cb(void *arg)
 			if (work->code != NNG_MQTT_SUCCESS) {
 				// SEND cleans up without dispatching rejected publications.
 				work->flag = 0;
-				if (work->proto != PROTO_MQTT_BROKER ||
+				if (work->state == END || work->proto != PROTO_MQTT_BROKER ||
 				    work->code == NANO_PUBLISH_IGNORED) {
 					work->state = SEND;
 					nng_aio_finish(work->aio, 0);
