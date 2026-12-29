@@ -277,7 +277,7 @@ main(void)
 	assert(conf_init_late(cfg) == 0);
 	nng_stream_listener_free(reserved);
 	nng_thread *broker;
-	assert(nng_thread_create(&broker, (void *) broker_start_with_conf, cfg) == 0);
+	assert(nng_thread_create(&broker, test_broker_start, cfg) == 0);
 	assert(test_env_wait_for_tcp_listener(port, 5000));
 	unsigned publishers = getenv("ORDER_TEST_PUBLISHERS")
 	    ? atoi(getenv("ORDER_TEST_PUBLISHERS")) : 1;

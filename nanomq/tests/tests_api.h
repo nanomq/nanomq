@@ -64,6 +64,12 @@ int webhook_msg_cnt = 0; // this is a silly signal to indicate whether the webho
 static nng_socket test_inproc_socket;
 static bool       test_inproc_socket_active = false;
 
+static inline void
+test_broker_start(void *arg)
+{
+	(void) broker_start_with_conf(arg);
+}
+
 #ifndef NANO_PLATFORM_WINDOWS
 typedef struct test_env_tracked_proc {
 	pid_t    pid;

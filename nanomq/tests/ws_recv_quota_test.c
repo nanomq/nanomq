@@ -113,6 +113,50 @@ publish_qos1(nng_socket sock, nng_stream *stream, nng_aio *aio)
 	}
 }
 
+// A WebSocket frame can contain a valid prefix followed by a rejected
+// SUBSCRIBE. The independent QoS sender must finish before DISCONNECT.
+static void
+check_final_reply(nng_socket sock, nng_stream *stream, nng_aio *aio)
+{
+	enum { count = 64 };
+	uint8_t publish[] = { 0x32, 7, 0, 1, 't', 0, 0, 0, 'x' };
+	uint8_t rejected[] = { 0x82, 11, 0, count + 1, 4,
+		SUBSCRIPTION_IDENTIFIER, 1, SUBSCRIPTION_IDENTIFIER, 2,
+		0, 1, 't', 0 };
+	uint8_t frame[count * sizeof(publish) + sizeof(rejected)];
+	nng_ctx ctx[count];
+	nng_aio *recv[count];
+
+	for (int i = 0; i < count; i++) {
+		publish[6] = (uint8_t) (i + 1);
+		memcpy(frame + i * sizeof(publish), publish, sizeof(publish));
+		// Keep the protocol receive path running while the ACKs drain.
+		assert(nng_ctx_open(&ctx[i], sock) == 0);
+		assert(nng_aio_alloc(&recv[i], NULL, NULL) == 0);
+		nng_aio_set_timeout(recv[i], 5000);
+		nng_ctx_recv(ctx[i], recv[i]);
+	}
+	memcpy(frame + count * sizeof(publish), rejected, sizeof(rejected));
+	wire_io(stream, aio, frame, sizeof(frame), true);
+	uint8_t reply[16];
+	for (int i = 0; i < count; i++) {
+		nng_aio_wait(recv[i]);
+		assert(nng_aio_result(recv[i]) == 0);
+		nng_msg *msg = nng_aio_get_msg(recv[i]);
+		assert(nng_msg_cmd_type(msg) == CMD_PUBLISH);
+		conn_param_free(nng_msg_get_conn_param(msg));
+		nng_msg_free(msg);
+		nng_aio_free(recv[i]);
+		assert(nng_ctx_close(ctx[i]) == 0);
+
+		assert(read_packet(stream, aio, reply, sizeof(reply)) == 4);
+		assert(reply[0] == CMD_PUBACK && reply[2] == 0 && reply[3] == i + 1);
+	}
+	assert(read_packet(stream, aio, reply, sizeof(reply)) == 4);
+	assert(reply[0] == CMD_DISCONNECT && reply[2] == PROTOCOL_ERROR &&
+	    reply[3] == 0);
+}
+
 static int
 check_transport(bool ws)
 {
@@ -159,10 +203,13 @@ check_transport(bool ws)
 	publish_qos1(sock, stream, aio);
 	fprintf(stderr, "%s: %d QoS 1 publishes acknowledged\n",
 	    ws ? "ws" : "tcp", PUBLISH_COUNT);
+	if (ws) {
+		check_final_reply(sock, stream, aio);
+	} else {
+		nng_stream_close(stream);
+	}
 
-	nng_stream_close(stream);
-	nng_stream_free(stream);
-	// Drain the disconnect notification before closing the broker socket.
+	// For WS the broker must close the connection on its own.
 	nng_msg *offline;
 	assert(nng_recvmsg(sock, &offline, 0) == 0);
 	assert(nng_msg_cmd_type(offline) == CMD_DISCONNECT_EV);
@@ -170,6 +217,7 @@ check_transport(bool ws)
 	conn_param_free(cp); // session
 	conn_param_free(cp); // notification
 	nng_msg_free(offline);
+	nng_stream_free(stream);
 	nng_aio_free(aio);
 	nng_stream_dialer_free(dialer);
 	assert(nng_close(sock) == 0); // The socket owns cfg.

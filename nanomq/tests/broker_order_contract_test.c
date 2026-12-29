@@ -320,7 +320,7 @@ cache_during_delivery(void *arg)
 	nng_aio_set_msg(delivery->aio, NULL);
 	// Session caching removes a resume registration without destroying
 	// the source. It must not start another receive on the cached pipe.
-	delivery->source->cp->clean_start = 0;
+	delivery->source->cp->session_expiry_interval = 60;
 	nni_pipe_close(delivery->source->pipe);
 	CHECK(nni_atomic_get_bool(&delivery->source->pipe->cache));
 }
