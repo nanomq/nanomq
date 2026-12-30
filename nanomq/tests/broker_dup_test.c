@@ -1,6 +1,7 @@
 // Check the actual MQTT wire headers, including broker retransmissions.
 #undef NDEBUG
 #include "include/broker.h"
+#include "include/mqtt_api.h"
 #include "tests_api.h"
 #include "core/reap.h"
 #include <nng/protocol/mqtt/mqtt_parser.h>
@@ -603,6 +604,48 @@ open_session(wire_client *client, const char *url, char id, bool clean,
 }
 
 static void
+test_listener_close(const char *url, conf *cfg)
+{
+	wire_client pub, live, cached;
+	char live_id = next_test_client_id++;
+	char cached_id = next_test_client_id++;
+	open_session(&live, url, live_id, true, 60, -1, false);
+	subscribe(&live, 5, 1);
+	open_session(&cached, url, cached_id, true, 60, -1, false);
+	uint8_t disconnect[] = { CMD_DISCONNECT, 0 };
+	expect_closed_after(&cached, disconnect, sizeof(disconnect));
+	nng_pipe saved = { .id = nanomq_siphash_32(&cached_id, 1, NULL) };
+	assert(nng_pipe_status(saved));
+
+	// Closing one listener must neither discard the existing session nor
+	// block the reaper while the live client transitions to offline.
+	nng_socket sock = nng_pipe_socket(saved);
+	assert(nng_listener_close(nng_pipe_listener(saved)) == 0);
+	expect_closed(&live);
+	assert(nng_pipe_status(saved));
+	nni_reap_drain();
+
+	nng_listener listener;
+	assert(nano_listen(sock, "nmq-tcp://127.0.0.1:0", &listener,
+	    0, cfg, NULL) == 0);
+	nng_sockaddr addr;
+	assert(nng_listener_get_addr(listener, NNG_OPT_LOCADDR, &addr) == 0);
+	uint8_t *port = (void *) &addr.s_in.sa_port;
+	char resume[64];
+	snprintf(resume, sizeof(resume), "tcp://127.0.0.1:%u",
+	    (port[0] << 8) | port[1]);
+	wire_open(&pub, resume, 5, next_test_client_id++);
+	publish(&pub, 5, 1, false);
+	expect_ping(&pub);
+	open_session(&live, resume, live_id, false, 0, -1, true);
+	ack_publish(&live, 1, expect_publish(&live, 5, 1, true));
+	open_session(&cached, resume, cached_id, false, 0, -1, true);
+	wire_close(&cached);
+	wire_close(&live);
+	wire_close(&pub);
+}
+
+static void
 test_session_will(const char *url)
 {
 	wire_client watch, client;
@@ -1157,6 +1200,10 @@ main(int argc, char **argv)
 		test_session_handoff(urls[0], DELAY_REPLY);
 		test_session_handoff(urls[0], ZERO_EXPIRY);
 		test_session_handoff(urls[0], RESUME_PENDING);
+#ifdef NNG_SUPP_TLS
+		test_listener_close(urls[2], cfg);
+#endif
+		test_listener_close(urls[0], cfg);
 		stop_broker(broker, NULL, 0, dbdir);
 		return 0;
 	}
