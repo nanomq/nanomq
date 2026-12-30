@@ -58,6 +58,15 @@ if(NANOMQ_TESTS)
         NANOMQ_TEST_CERT_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../../etc/certs")
     set_tests_properties(nanomq.broker_dup_test PROPERTIES
         RUN_SERIAL TRUE SKIP_RETURN_CODE 77 TIMEOUT 240)
+    add_test(NAME nanomq.broker_quota_test COMMAND broker_dup_test --quota)
+    set_tests_properties(nanomq.broker_quota_test PROPERTIES
+        RUN_SERIAL TRUE SKIP_RETURN_CODE 77 TIMEOUT 60)
+    if(NNG_ENABLE_SQLITE)
+        add_test(NAME nanomq.broker_quota_sqlite_test COMMAND broker_dup_test --quota)
+        set_tests_properties(nanomq.broker_quota_sqlite_test PROPERTIES
+            ENVIRONMENT "NANOMQ_ACK_TEST_SQLITE=1"
+            RUN_SERIAL TRUE SKIP_RETURN_CODE 77 TIMEOUT 60)
+    endif()
 endif()
 nanomq_test(webhook_test)
 nanomq_test(webhook_base62_test)
