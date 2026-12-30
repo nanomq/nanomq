@@ -28,14 +28,20 @@ transfer(nng_stream *stream, nng_aio *aio, uint8_t *data, size_t len, bool send)
 }
 
 static size_t
-connect_packet(uint8_t *packet, uint8_t version)
+connect_packet(uint8_t *packet, uint8_t version, uint8_t expiry)
 {
 	const char *client = version == 5 ? "disconnect-v5" : "disconnect-v3";
 	size_t client_len = strlen(client);
 	uint8_t prefix[] = { 0x10, 0, 0, 4, 'M', 'Q', 'T', 'T', version, 2, 0, 60 };
 	memcpy(packet, prefix, sizeof(prefix));
 	size_t len = sizeof(prefix);
-	if (version == 5) packet[len++] = 0; // CONNECT properties
+	if (expiry != 0) {
+		uint8_t props[] = { 5, SESSION_EXPIRY_INTERVAL, 0, 0, 0, expiry };
+		memcpy(packet + len, props, sizeof(props));
+		len += sizeof(props);
+	} else if (version == 5) {
+		packet[len++] = 0;
+	}
 	packet[len++] = 0;
 	packet[len++] = (uint8_t) client_len;
 	memcpy(packet + len, client, client_len);
@@ -45,7 +51,7 @@ connect_packet(uint8_t *packet, uint8_t version)
 }
 
 static void
-check_disconnect(uint8_t version, bool pending_publish)
+check_disconnect(uint8_t version, bool pending_publish, uint8_t expiry)
 {
 	conf *config = nng_zalloc(sizeof(*config));
 	assert(config != NULL);
@@ -85,7 +91,7 @@ check_disconnect(uint8_t version, bool pending_publish)
 	nng_stream *client = nng_aio_get_output(io, 0);
 	assert(client != NULL);
 	uint8_t wire[128];
-	size_t len = connect_packet(wire, version);
+	size_t len = connect_packet(wire, version, expiry);
 	transfer(client, io, wire, len, true);
 	nng_aio_wait(receivers[0]);
 	assert(nng_aio_result(receivers[0]) == 0);
@@ -127,11 +133,12 @@ check_disconnect(uint8_t version, bool pending_publish)
 			len = 6;
 		}
 	}
-	uint8_t disconnect_v3[] = { 0xe0, 0 };
-	/* MQTT5: success reason, Session Expiry Interval = 0. */
+	uint8_t normal[] = { 0xe0, 0 };
+	/* Omit the property to keep the nonzero CONNECT expiry. */
 	uint8_t disconnect_v5[] = { 0xe0, 7, 0, 5, 0x11, 0, 0, 0, 0 };
-	uint8_t *disconnect = version == 5 ? disconnect_v5 : disconnect_v3;
-	size_t disconnect_len = version == 5 ? sizeof(disconnect_v5) : sizeof(disconnect_v3);
+	bool explicit_zero = version == 5 && expiry == 0;
+	uint8_t *disconnect = explicit_zero ? disconnect_v5 : normal;
+	size_t disconnect_len = explicit_zero ? sizeof(disconnect_v5) : sizeof(normal);
 	memcpy(wire + len, disconnect, disconnect_len);
 	transfer(client, io, wire, len + disconnect_len, true);
 	if (!pending_publish) {
@@ -164,7 +171,8 @@ check_disconnect(uint8_t version, bool pending_publish)
 			assert(publication == NULL);
 			publication = msg;
 		} else {
-			assert(command == CMD_DISCONNECT_EV && offline == NULL);
+			assert(command == (expiry ? CMD_CACHED_DISCONNECT : CMD_DISCONNECT_EV));
+			assert(offline == NULL);
 			offline = msg;
 		}
 	}
@@ -173,9 +181,23 @@ check_disconnect(uint8_t version, bool pending_publish)
 	assert(timeouts == (pending_publish ? 1u : 2u));
 	cparam = nng_msg_get_conn_param(offline);
 	assert(conn_param_get_protover(cparam) == version);
+	assert(nano_msg_notify_code(offline) == 0);
 	conn_param_free(cparam); // notification reference
-	conn_param_free(cparam); // transferred protocol reference (no Will)
+	if (!expiry) {
+		conn_param_free(cparam); // transferred protocol reference (no Will)
+	}
 	nng_msg_free(offline);
+	if (expiry == 1) {
+		// The 300 ms receivers got exactly one offline notification.
+		// Expiry should only retire subscriptions, never report a takeover.
+		nng_msg *end;
+		assert(nng_socket_set_ms(broker, NNG_OPT_RECVTIMEO, 2000) == 0);
+		assert(nng_recvmsg(broker, &end, 0) == 0);
+		assert(nng_msg_cmd_type(end) == CMD_SESSION_END);
+		assert(nng_msg_get_conn_param(end) == cparam);
+		conn_param_free(cparam);
+		nng_msg_free(end);
+	}
 	if (publication != NULL) {
 		/* Handle offline first: the outstanding publish must keep CP alive. */
 		cparam = nng_msg_get_conn_param(publication);
@@ -198,10 +220,12 @@ check_disconnect(uint8_t version, bool pending_publish)
 int
 main(void)
 {
-	check_disconnect(4, true);
-	check_disconnect(5, true);
-	check_disconnect(4, false);
-	check_disconnect(5, false);
+	check_disconnect(4, true, 0);
+	check_disconnect(5, true, 0);
+	check_disconnect(4, false, 0);
+	check_disconnect(5, false, 0);
+	check_disconnect(5, true, 1);
+	check_disconnect(5, false, 60);
 	nng_fini();
 	return 0;
 }
