@@ -218,9 +218,11 @@ static void
 test_forward(const char *puburl, const char *url, uint8_t pubver, uint8_t subver)
 {
 	wire_client pub, sub[3];
-	wire_open(&pub, puburl, pubver, 'p');
+	// Avoid taking over clients that are still closing in a previous case.
+	char id = 'A' + 8 * (pubver - 4) + 4 * (subver - 4);
+	wire_open(&pub, puburl, pubver, id++);
 	for (uint8_t qos = 0; qos < 3; qos++) {
-		wire_open(&sub[qos], url, subver, '0' + qos);
+		wire_open(&sub[qos], url, subver, id++);
 		subscribe(&sub[qos], subver, qos);
 	}
 	for (uint8_t qos = 0; qos < 3; qos++) {
@@ -262,8 +264,8 @@ static void
 test_overlapping_retry(const char *puburl, const char *url, uint8_t version)
 {
 	wire_client pub, sub;
-	wire_open(&pub, puburl, version, 'p');
-	wire_open(&sub, url, version, 's');
+	wire_open(&pub, puburl, version, 'q');
+	wire_open(&sub, url, version, 't');
 	// The two QoS 0 deliveries fill the first IOV batch. The QoS 1
 	// delivery is continued by the TCP/TLS send callback.
 	uint8_t body[] = { 0, 2, 0,
@@ -327,14 +329,20 @@ repeat_ack_with_ping(wire_client *client, uint8_t qos, uint16_t pid)
 static char next_test_client_id = '!';
 
 static void
-expect_closed(wire_client *client)
+send_and_expect_close(wire_client *client, uint8_t *packet, size_t len)
 {
-	uint8_t byte;
-	nng_iov iov = { &byte, 1 };
-	assert(nng_aio_set_iov(client->aio, 1, &iov) == 0);
-	nng_stream_recv(client->stream, client->aio);
-	nng_aio_wait(client->aio);
-	int rv = nng_aio_result(client->aio);
+	// Arm the read before the broker can close the WebSocket.
+	uint8_t  byte;
+	nng_iov  iov = { &byte, 1 };
+	nng_aio *read;
+	assert(nng_aio_alloc(&read, NULL, NULL) == 0);
+	nng_aio_set_timeout(read, 5000);
+	assert(nng_aio_set_iov(read, 1, &iov) == 0);
+	nng_stream_recv(client->stream, read);
+	wire_io(client, packet, len, true);
+	nng_aio_wait(read);
+	int rv = nng_aio_result(read);
+	nng_aio_free(read);
 	assert(rv == NNG_ECLOSED || rv == NNG_ECONNSHUT ||
 	    rv == NNG_ECONNRESET || rv == NNG_ECONNREFUSED);
 	wire_close(client);
@@ -377,8 +385,7 @@ test_session_recovery(const char *url, const char *resume_url)
 	publish(&pub, 4, 1, false);
 	uint16_t pid = expect_publish(&sub, 4, 1, false);
 	uint8_t rejected[] = { 0x82, 2, 0, 2, 0x40, 2, pid >> 8, pid & 0xff };
-	wire_io(&sub, rejected, sizeof(rejected), true);
-	expect_closed(&sub);
+	send_and_expect_close(&sub, rejected, sizeof(rejected));
 	// Both lookups use the same pipe ID, even across a transport change.
 	nng_pipe cached = { .id = nanomq_siphash_32("r", 1, NULL) };
 	conn_param *before = nng_pipe_cparam(cached);
@@ -680,8 +687,7 @@ test_partial_ack(const char *url, const char *resume_url)
 	expect_ack(&sub, 0x90, 2);
 	expect_ping(&sub);
 	uint8_t disconnect[] = { 0xe0, 0 };
-	wire_io(&sub, disconnect, sizeof(disconnect), true);
-	expect_closed(&sub);
+	send_and_expect_close(&sub, disconnect, sizeof(disconnect));
 
 	wire_dial(&sub, resume_url);
 	wire_send(&sub, 0x10, connect, sizeof(connect));
@@ -714,7 +720,14 @@ test_quota_boundary(const char *url)
 	expect_ping(&sub); // The other subscription copies consumed no extra slots.
 	publish_id(&pub, 5, 1, false, 31);
 	expect_publish(&sub, 5, 0, false);
-	expect_ping(&sub); // QoS > 0 copies are deferred; the QoS 0 match still arrives.
+	expect_ping(&sub);
+	// One packet is in flight and three are deferred. New matches
+	// beyond max_mqueue_len must leave the other PIDs and QoS 0 alone.
+	for (uint16_t i = 40; i < 45; i++) {
+		publish_id(&pub, 5, 1, false, i);
+		expect_publish(&sub, 5, 0, false);
+	}
+	expect_ping(&sub);
 	// A duplicate ACK must not open a second slot. Each queued copy
 	// arrives once, with a fresh PID and DUP clear.
 	for (int i = 0; i < 3; ++i) {
@@ -728,7 +741,9 @@ test_quota_boundary(const char *url)
 	ack_publish(&sub, 1, pid);
 	expect_ping(&sub);
 	publish_id(&pub, 5, 1, false, 32);
+	uint16_t last = pid;
 	pid = expect_publish(&sub, 5, 1, false);
+	assert(pid == last + 1);
 	expect_publish(&sub, 5, 0, false);
 	ack_publish(&sub, 1, pid);
 	assert(expect_publish(&sub, 5, 1, false) == pid + 1);
@@ -740,8 +755,9 @@ test_quota_boundary(const char *url)
 }
 
 int
-main(void)
+main(int argc, char **argv)
 {
+	bool quota_only = argc == 2 && strcmp(argv[1], "--quota") == 0;
 	setvbuf(stdout, NULL, _IOLBF, 0);
 	if (!test_env_allows_network_binds()) {
 		fprintf(stderr, "skip: listening sockets unavailable\n");
@@ -781,6 +797,9 @@ main(void)
 	cfg->url = nng_strdup(broker_urls[0]);
 	cfg->parallel = 4;
 	cfg->qos_duration = 1;
+	if (quota_only) {
+		cfg->msq_len = 3;
+	}
 	cfg->batch_resend = true;
 	if (conf_init_late(cfg) != 0)
 		abort();
@@ -811,6 +830,15 @@ main(void)
 	for (size_t i = 0; i < transports; i++) {
 		assert(test_env_wait_for_tcp_listener(ports[i], 5000));
 	}
+	if (quota_only) {
+		for (size_t i = 0; i < transports; i++) {
+			test_quota_boundary(urls[i]);
+		}
+		broker_stop_for_test();
+		nng_thread_destroy(broker);
+		nni_reap_drain();
+		return 0;
+	}
 	for (size_t i = 0; getenv("NANOMQ_ACK_FILTER_ONLY") == NULL && i < transports; i++) {
 		for (uint8_t pubver = 4; pubver <= 5; pubver++) {
 			for (uint8_t subver = 4; subver <= 5; subver++) {
@@ -835,7 +863,6 @@ main(void)
 			test_batch_ack_progress(urls[i], version, false);
 			test_batch_ack_progress(urls[i], version, true);
 		}
-		test_quota_boundary(urls[i]);
 	}
 	wire_client pending[4];
 	conn_param *observed[4];
