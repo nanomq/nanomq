@@ -282,8 +282,7 @@ test_overlapping_retry(const char *puburl, const char *url, uint8_t version)
 	expect_publish(&sub, version, 0, false);
 	expect_publish(&sub, version, 0, false);
 	uint16_t pid = expect_publish(&sub, version, 1, false);
-	expect_publish(&sub, version, 0, false);
-	expect_publish(&sub, version, 0, false);
+	// The QoS 0 copies have already been delivered.
 	assert(expect_publish(&sub, version, 1, true) == pid);
 	ack_publish(&sub, 1, pid);
 	wire_close(&sub);
@@ -531,7 +530,7 @@ test_batch_ack_progress(const char *url, uint8_t version, bool overlapping)
 	wire_open(&pub, url, version, next_test_client_id++);
 	wire_open(&sub, url, version, next_test_client_id++);
 	if (overlapping) {
-		// Cache once even when TCP/TLS must continue in another send callback.
+		// Each matching PID must survive an IOV continuation independently.
 		uint8_t body[] = { 0, 2, 0, 0, 3, 'd', 'u', 'p', 1,
 			0, 1, '+', 1, 0, 1, '#', 1 };
 		uint8_t header, reply[128];
@@ -558,15 +557,12 @@ test_batch_ack_progress(const char *url, uint8_t version, bool overlapping)
 			assert(ids[i] != ids[i - 1]);
 		}
 	}
-	for (int j = 0; j < copies; j++) {
-		assert(expect_publish(&sub, version, 1, true) == ids[0]);
-	}
+	// Only the first ID of each publication is still outstanding.
+	assert(expect_publish(&sub, version, 1, true) == ids[0]);
 	for (int i = 0; i < 3; i++) {
 		ack_publish(&sub, 1, ids[i]);
 		if (i < 2) {
-			for (int j = 0; j < copies; j++) {
-				assert(expect_publish(&sub, version, 1, true) == ids[i + 1]);
-			}
+			assert(expect_publish(&sub, version, 1, true) == ids[i + 1]);
 		}
 		repeat_ack(&sub, 1, ids[i]);
 		// Old ACKs must not immediately resend the next cached message.
@@ -643,6 +639,64 @@ test_ws_receive_capacity(const char *url, uint8_t version)
 	    url, version);
 }
 
+static uint16_t
+expect_subid(wire_client *sub, uint8_t flags, uint8_t subid)
+{
+	uint8_t header, body[128];
+	assert(wire_recv(sub, &header, body) == 12);
+	assert(header == flags && memcmp(body, "\0\3dup", 5) == 0);
+	assert(body[7] == 2 && body[8] == 0x0b && body[9] == subid);
+	assert(body[10] == 'o' && body[11] == 'k');
+	return (uint16_t) (body[5] << 8) | body[6];
+}
+
+static void
+test_partial_ack(const char *url, const char *resume_url)
+{
+	wire_client pub, sub;
+	uint8_t header, reply[128];
+	uint8_t connect[] = { 0, 4, 'M', 'Q', 'T', 'T', 5, 0, 0, 60,
+		5, 0x11, 0, 0, 0, 60, 0, 1, (uint8_t) next_test_client_id++ };
+	uint8_t exact[] = { 0, 1, 2, 0x0b, 1, 0, 3, 'd', 'u', 'p', 1 };
+	uint8_t wildcard[] = { 0, 2, 2, 0x0b, 2, 0, 1, '+', 1 };
+	wire_open(&pub, url, 5, next_test_client_id++);
+	wire_dial(&sub, url);
+	wire_send(&sub, 0x10, connect, sizeof(connect));
+	assert(wire_recv(&sub, &header, reply) >= 3 && header == 0x20);
+	assert(reply[0] == 0 && reply[1] == 0);
+	wire_send(&sub, 0x82, exact, sizeof(exact));
+	expect_ack(&sub, 0x90, 1);
+	wire_send(&sub, 0x82, wildcard, sizeof(wildcard));
+	expect_ack(&sub, 0x90, 2);
+	publish(&pub, 5, 1, false);
+	uint16_t first = expect_subid(&sub, 0x32, 1);
+	uint16_t second = expect_subid(&sub, 0x32, 2);
+	assert(first && second && first != second);
+	ack_publish(&sub, 1, first);
+	// A replacement subscription must not change an outstanding copy.
+	wildcard[4] = 3;
+	wildcard[8] = 0;
+	wire_send(&sub, 0x82, wildcard, sizeof(wildcard));
+	expect_ack(&sub, 0x90, 2);
+	expect_ping(&sub);
+	uint8_t disconnect[] = { 0xe0, 0 };
+	wire_io(&sub, disconnect, sizeof(disconnect), true);
+	expect_closed(&sub);
+
+	wire_dial(&sub, resume_url);
+	wire_send(&sub, 0x10, connect, sizeof(connect));
+	assert(wire_recv(&sub, &header, reply) >= 3 && header == 0x20);
+	assert(reply[0] == 1 && reply[1] == 0);
+	assert(expect_subid(&sub, 0x3a, 2) == second);
+	ack_publish(&sub, 1, second);
+	expect_ping(&sub);
+	wire_close(&sub);
+	wire_close(&pub);
+	wire_open(&sub, resume_url, 5, connect[18]);
+	wire_close(&sub);
+	printf("PASS partial ACK preserves PID and SubID %s -> %s\n", url, resume_url);
+}
+
 static void
 test_quota_boundary(const char *url)
 {
@@ -660,17 +714,29 @@ test_quota_boundary(const char *url)
 	expect_ping(&sub); // The other subscription copies consumed no extra slots.
 	publish_id(&pub, 5, 1, false, 31);
 	expect_publish(&sub, 5, 0, false);
-	expect_ping(&sub); // QoS > 0 copies are dropped; the QoS 0 match still arrives.
+	expect_ping(&sub); // QoS > 0 copies are deferred; the QoS 0 match still arrives.
+	// A duplicate ACK must not open a second slot. Each queued copy
+	// arrives once, with a fresh PID and DUP clear.
+	for (int i = 0; i < 3; ++i) {
+		ack_publish(&sub, 1, pid);
+		uint16_t next = expect_publish(&sub, 5, 1, false);
+		assert(next == pid + 1);
+		repeat_ack(&sub, 1, pid);
+		expect_ping(&sub);
+		pid = next;
+	}
 	ack_publish(&sub, 1, pid);
 	expect_ping(&sub);
 	publish_id(&pub, 5, 1, false, 32);
 	pid = expect_publish(&sub, 5, 1, false);
 	expect_publish(&sub, 5, 0, false);
 	ack_publish(&sub, 1, pid);
+	assert(expect_publish(&sub, 5, 1, false) == pid + 1);
+	ack_publish(&sub, 1, pid + 1);
 	expect_ping(&sub);
 	wire_close(&sub);
 	wire_close(&pub);
-	printf("PASS quota=1/drop/recovery %s MQTT 5\n", url);
+	printf("PASS quota=1/defer/recovery %s MQTT 5\n", url);
 }
 
 int
@@ -751,12 +817,11 @@ main(void)
 				test_forward(urls[0], urls[i], pubver, subver);
 			}
 			test_retry(urls[0], urls[i], pubver);
-			if (i % 2 == 0) {
-				test_overlapping_retry(urls[0], urls[i], pubver);
-			}
+			test_overlapping_retry(urls[0], urls[i], pubver);
 		}
 	}
 	for (size_t i = 0; i < transports; i++) {
+		test_partial_ack(urls[i], urls[(i + 1) % transports]);
 		test_packet_rejection(urls[i]);
 		test_session_recovery(urls[i], urls[i]);
 		test_session_recovery(urls[i], urls[(i + 1) % transports]);
