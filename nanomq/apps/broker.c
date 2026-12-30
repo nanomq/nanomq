@@ -597,24 +597,35 @@ server_cb(void *arg)
 			work->state = WAIT;
 			nng_aio_finish(work->aio, 0);
 			break;
-		} else if (work->flag == CMD_DISCONNECT_EV) {
-			// Now v4 as default/send V5 notify msg?
-			hook_entry(work, 0);
-			nng_msg_set_cmd_type(msg, CMD_PUBLISH);
-			handle_pub(work, work->pipe_ct,
-			    MQTT_PROTOCOL_VERSION_v311, true);
-			work->flag = CMD_PUBLISH;
-			// TODO set reason code
-			// uint8_t *payload = nng_msg_payload_ptr(work->msg);
-			// uint8_t reason_code = *(payload+16);
-			// free client ctx
-			if (dbhash_check_id(work->pid.id)) {
-				destroy_sub_client(work->pid.id, work->db);
+		} else if (work->flag == CMD_DISCONNECT_EV ||
+		    work->flag == CMD_CACHED_DISCONNECT ||
+		    work->flag == CMD_SESSION_END) {
+			bool cached = work->flag == CMD_CACHED_DISCONNECT;
+			if (work->flag != CMD_SESSION_END) {
+				work->flag = CMD_DISCONNECT_EV;
+				hook_entry(work, work->proto == PROTO_MQTT_BROKER
+				        ? nano_msg_notify_code(msg) : 0);
+				nng_msg_set_cmd_type(msg, CMD_PUBLISH);
+				handle_pub(work, work->pipe_ct,
+				    MQTT_PROTOCOL_VERSION_v311, true);
+				work->flag = CMD_PUBLISH;
 			}
-			// delete topic alias
-			dbhash_del_atpair_queue(work->pid.id);
-			// bridge's will msg only valid at remote
-			if (work->proto != PROTO_MQTT_BRIDGE) {
+			if (!cached) {
+				if (dbhash_check_id(work->pid.id)) {
+					destroy_sub_client(work->pid.id, work->db);
+				}
+				dbhash_del_atpair_queue(work->pid.id);
+			}
+			if (work->flag == CMD_SESSION_END) {
+				conn_param_free(work->cparam);
+				work->cparam = NULL;
+				nng_msg_free(work->msg);
+				work->msg = NULL;
+				nng_ctx_recv(work->ctx, work->aio);
+				break;
+			}
+			// Cached Wills arrive separately. Bridge Wills are remote.
+			if (!cached && work->proto != PROTO_MQTT_BRIDGE) {
 				if (conn_param_get_will_flag(work->cparam) == 0 ||
 				    !conn_param_get_will_topic(work->cparam) ||
 				    !conn_param_get_will_msg(work->cparam)) {

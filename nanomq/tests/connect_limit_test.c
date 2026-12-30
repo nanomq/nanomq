@@ -204,6 +204,7 @@ expect_offline(nng_socket sock, bool protocol_error)
 	assert(nng_msg_cmd_type(msg) == CMD_DISCONNECT_EV);
 	if (protocol_error) {
 		// DISCONNECT completion must not replace the MQTT reason with ECLOSED.
+		assert(nano_msg_notify_code(msg) == PROTOCOL_ERROR);
 		char     event[256];
 		uint32_t len;
 		uint8_t *payload = nng_mqtt_msg_get_publish_payload(msg, &len);
@@ -344,6 +345,12 @@ check_packet_validation(nng_socket sock, nng_stream_dialer *dialer, nng_aio *aio
 		0, 1, 't', 0 };
 	nng_stream *stream = open_session(sock, dialer, aio, 5, 14, false);
 	send_rejected(stream, aio, duplicate, PROTOCOL_ERROR);
+	expect_offline(sock, true);
+	// CONNECT omitted Session Expiry. DISCONNECT cannot make it nonzero.
+	uint8_t extend[] = { CMD_DISCONNECT, 7, 0, 5,
+		SESSION_EXPIRY_INTERVAL, 0, 0, 0, 60 };
+	stream = open_session(sock, dialer, aio, 5, 14, false);
+	send_rejected(stream, aio, extend, PROTOCOL_ERROR);
 	expect_offline(sock, true);
 #ifdef CONNECT_FAULT_INJECTION
 	stream = open_session(sock, dialer, aio, 5, 14, false);

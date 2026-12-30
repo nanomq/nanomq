@@ -129,9 +129,9 @@ wire_close(wire_client *client)
 }
 
 static void
-subscribe(wire_client *client, uint8_t version, uint8_t qos)
+subscribe(wire_client *client, uint8_t version, uint8_t options)
 {
-	uint8_t body[] = { 0, 1, 0, 0, 3, 'd', 'u', 'p', qos };
+	uint8_t body[] = { 0, 1, 0, 0, 3, 'd', 'u', 'p', options };
 	if (version == 4) {
 		memmove(body + 2, body + 3, 6);
 	}
@@ -139,7 +139,7 @@ subscribe(wire_client *client, uint8_t version, uint8_t qos)
 	uint8_t header, reply[128];
 	size_t len = wire_recv(client, &header, reply);
 	assert(header == 0x90 && len == (version == 5 ? 4 : 3));
-	assert(reply[0] == 0 && reply[1] == 1 && reply[len - 1] == qos);
+	assert(reply[0] == 0 && reply[1] == 1 && reply[len - 1] == (options & 3));
 }
 
 static void
@@ -636,6 +636,45 @@ test_session_will(const char *url)
 	assert(nng_clock() - start >= 900);
 	open_session(&client, url, 'C', false, 0, -1, true);
 	wire_close(&client);
+	// Session expiry must still release a Will with a longer delay.
+	open_session(&client, url, 'D', true, 1, 30, false);
+	wire_close(&client);
+	expect_publish(&watch, 5, 0, false);
+	wire_close(&watch);
+}
+
+static void
+test_no_local_will(const char *url)
+{
+	wire_client watch, client;
+	uint8_t header, body[128];
+	// Clean Start, QoS 1 Will and a persistent session.
+	uint8_t connect[] = { 0, 4, 'M', 'Q', 'T', 'T', 5, 0x0e, 0, 60,
+		5, SESSION_EXPIRY_INTERVAL, 0, 0, 0, 60, 0, 1, 'N',
+		0, 0, 3, 'd', 'u', 'p', 0, 2, 'o', 'k' };
+	wire_open(&watch, url, 5, 'V');
+	subscribe(&watch, 5, 0);
+	wire_dial(&client, url);
+	wire_send(&client, CMD_CONNECT, connect, sizeof(connect));
+	assert(wire_recv(&client, &header, body) >= 3 && header == CMD_CONNACK);
+	assert(body[1] == 0);
+	subscribe(&client, 5, 0x05); // No Local, QoS 1.
+	wire_close(&client);
+	expect_publish(&watch, 5, 0, false);
+	wire_close(&watch);
+
+	// A different publisher's message must be first in the offline queue.
+	uint8_t other[] = { 0, 3, 'd', 'u', 'p', 0, 7, 0, 'p', 'e', 'e', 'r' };
+	wire_open(&watch, url, 5, 'F');
+	wire_send(&watch, 0x32, other, sizeof(other));
+	expect_ack(&watch, CMD_PUBACK, 7);
+	expect_ping(&watch);
+	open_session(&client, url, 'N', false, 0, -1, true);
+	assert(wire_recv(&client, &header, body) == sizeof(other));
+	assert(header == 0x3a && memcmp(body + 8, "peer", 4) == 0);
+	ack_publish(&client, 1, ((uint16_t) body[5] << 8) | body[6]);
+	expect_ping(&client);
+	wire_close(&client);
 	wire_close(&watch);
 }
 
@@ -643,6 +682,14 @@ static void
 test_zero_expiry(const char *url)
 {
 	wire_client pub, sub;
+	uint8_t header, body[128];
+	uint8_t extend[] = { 0, 5, SESSION_EXPIRY_INTERVAL, 0, 0, 0, 60 };
+	open_session(&sub, url, 'Z', true, 0, -1, false);
+	wire_send(&sub, CMD_DISCONNECT, extend, sizeof(extend));
+	assert(wire_recv(&sub, &header, body) == 2 && header == CMD_DISCONNECT);
+	assert(body[0] == PROTOCOL_ERROR && body[1] == 0);
+	expect_closed(&sub);
+
 	wire_open(&pub, url, 5, 'P');
 	open_session(&sub, url, 'Z', false, 0, -1, false);
 	subscribe(&sub, 5, 1);
@@ -1099,6 +1146,9 @@ main(int argc, char **argv)
 #ifdef DELAY_DISCONNECT
 	if (handoff) {
 		test_session_will(urls[0]);
+		for (size_t i = 0; i < transports; i++) {
+			test_no_local_will(urls[i]);
+		}
 		test_zero_expiry(urls[0]);
 		test_session_handoff(urls[0], SEND_FAILURE);
 		test_session_handoff(urls[1], CLIENT_DISCONNECT);
