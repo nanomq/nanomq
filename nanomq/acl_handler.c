@@ -276,10 +276,11 @@ auth_acl(conf *config, acl_action_type act_type, conn_param *param,
 			bool   found       = false;
 			bool   free_flag   = false;
 			char  *rule_topic  = NULL;
+			const char *cid = (const char *) conn_param_get_clientid(param);
+			const char *usr = (const char *) conn_param_get_username(param);
 			for (size_t j = 0; j < rule->topic_count && found != true; j++) {
-				const char *cid = (const char *) conn_param_get_clientid(param);
-				const char *usr = (const char *) conn_param_get_username(param);
-				if ((strstr(rule->topics[j], placeholder_clientid) != NULL &&
+				if (rule->topics[j] != NULL &&
+				   ((strstr(rule->topics[j], placeholder_clientid) != NULL &&
 				     (cid == NULL || cid[0] == '\0')) ||
 				    (strstr(rule->topics[j], placeholder_username) != NULL &&
 				     (usr == NULL || usr[0] == '\0'))) {
