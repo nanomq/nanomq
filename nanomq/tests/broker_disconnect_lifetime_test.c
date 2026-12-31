@@ -137,8 +137,14 @@ check_disconnect(uint8_t version, bool pending_publish, uint8_t expiry)
 	/* Omit the property to keep the nonzero CONNECT expiry. */
 	uint8_t disconnect_v5[] = { 0xe0, 7, 0, 5, 0x11, 0, 0, 0, 0 };
 	bool explicit_zero = version == 5 && expiry == 0;
+	// DISCONNECT with Will (0x04) must reach the offline notification.
+	uint8_t with_will[] = { 0xe0, 1, 4 };
 	uint8_t *disconnect = explicit_zero ? disconnect_v5 : normal;
 	size_t disconnect_len = explicit_zero ? sizeof(disconnect_v5) : sizeof(normal);
+	if (expiry == 60) {
+		disconnect = with_will;
+		disconnect_len = sizeof(with_will);
+	}
 	memcpy(wire + len, disconnect, disconnect_len);
 	transfer(client, io, wire, len + disconnect_len, true);
 	if (!pending_publish) {
@@ -181,7 +187,7 @@ check_disconnect(uint8_t version, bool pending_publish, uint8_t expiry)
 	assert(timeouts == (pending_publish ? 1u : 2u));
 	cparam = nng_msg_get_conn_param(offline);
 	assert(conn_param_get_protover(cparam) == version);
-	assert(nano_msg_notify_code(offline) == 0);
+	assert(nano_msg_notify_code(offline) == (expiry == 60 ? 4 : 0));
 	conn_param_free(cparam); // notification reference
 	if (!expiry) {
 		conn_param_free(cparam); // transferred protocol reference (no Will)

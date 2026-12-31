@@ -6,11 +6,6 @@
 
 #include "broker.h"
 
-typedef struct {
-	uint32_t pid;
-	dbtree *db;
-}  sub_destroy_info;
-
 /*
  * Use to decode sub msg.
  */

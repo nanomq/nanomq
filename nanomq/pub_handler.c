@@ -1691,12 +1691,17 @@ handle_pub(nano_work *work, struct pipe_content *pipe_ct, uint8_t proto,
 				return TOPIC_ALIAS_INVALID;
 			}
 
+			conn_param *cp = work->proto == PROTO_MQTT_BROKER
+			    ? work->cparam : NULL;
 			if (len > 0 && topic != NULL) {
-				dbhash_insert_atpair(
-				    work->pid.id, alias_val, topic);
+				if (cp == NULL) {
+					dbhash_insert_atpair(work->pid.id, alias_val, topic);
+				} else if (conn_param_set_topic_alias(cp, alias_val, topic) != 0) {
+					return NMQ_SERVER_BUSY;
+				}
 			} else {
-				char *tp = dbhash_find_atpair(
-				    work->pid.id, alias_val);
+				char *tp = cp != NULL ? conn_param_get_topic_alias(cp, alias_val)
+				                      : dbhash_find_atpair(work->pid.id, alias_val);
 				if (tp) {
 					topic = work->pub_packet->var_header
 					        .publish.topic_name.body = tp;

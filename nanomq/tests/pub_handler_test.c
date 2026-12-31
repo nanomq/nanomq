@@ -113,7 +113,6 @@ init_v5_pub_work(nano_work *work, conf *cfg, uint32_t pid, nng_msg *msg)
 static void
 release_v5_pub_work(nano_work *work)
 {
-	dbhash_del_atpair_queue(work->pid.id);
 	free_pub_packet(work->pub_packet);
 	nng_msg_free(work->msg);
 	conn_param_free(work->cparam);
@@ -199,9 +198,6 @@ test_pub_v5_topic_alias_all_auth_disabled()
 
 	nano_work *work = nng_zalloc(sizeof(*work));
 	dbhash_init_pipe_table();
-	// the topic alias table is a global hash initialized once at broker
-	// startup (broker.c), mirror it here for the alias insert/lookup
-	dbhash_init_alias_table();
 
 	nng_msg *msg1, *msg2;
 	build_v5_pub_msg(&msg1, "alias/reuse/test", 1, "message-1");
@@ -223,10 +219,17 @@ test_pub_v5_topic_alias_all_auth_disabled()
 	assert(strcmp(work->pub_packet->var_header.publish.topic_name.body,
 	           "alias/reuse/test") == 0);
 
+	// Reusing the pipe ID does not carry an alias between connections.
+	nano_work *next = nng_zalloc(sizeof(*next));
+	nng_msg *msg3;
+	build_v5_pub_msg(&msg3, "", 1, "message-3");
+	init_v5_pub_work(next, cfg, work->pid.id, msg3);
+	assert(handle_pub(next, next->pipe_ct, next->proto_ver, false) ==
+	    TOPIC_ALIAS_INVALID);
+	release_v5_pub_work(next);
 	nng_msg_free(msg1);
 	release_v5_pub_work(work);
 	dbhash_destroy_pipe_table();
-	dbhash_destroy_alias_table();
 	conf_fini(cfg);
 }
 
@@ -250,13 +253,13 @@ test_pub_v5_topic_alias_auth_enabled()
 
 	nano_work *work = nng_zalloc(sizeof(*work));
 	dbhash_init_pipe_table();
-	dbhash_init_alias_table();
-	// topic alias 1 was established by an earlier (allowed) publish
-	dbhash_insert_atpair(0x65802, 1, "alias/reuse/test");
 
 	nng_msg *msg2;
 	build_v5_pub_msg(&msg2, "", 1, "message-2");
 	init_v5_pub_work(work, cfg, 0x65802, msg2);
+	// An earlier allowed publish established this connection's alias.
+	assert(conn_param_set_topic_alias(
+	           work->cparam, 1, "alias/reuse/test") == 0);
 
 	reason_code rc = handle_pub(work, work->pipe_ct, work->proto_ver, false);
 #ifdef ACL_SUPP
@@ -271,7 +274,6 @@ test_pub_v5_topic_alias_auth_enabled()
 
 	release_v5_pub_work(work);
 	dbhash_destroy_pipe_table();
-	dbhash_destroy_alias_table();
 	conf_fini(cfg);
 }
 
