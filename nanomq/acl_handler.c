@@ -283,7 +283,7 @@ auth_acl(conf *config, acl_action_type act_type, conn_param *param,
 				   ((strstr(rule->topics[j], placeholder_clientid) != NULL &&
 				     (cid == NULL || cid[0] == '\0')) ||
 				    (strstr(rule->topics[j], placeholder_username) != NULL &&
-				     (usr == NULL || usr[0] == '\0'))) {
+				     (usr == NULL || usr[0] == '\0')))) {
 					// Required placeholder value is absent: this topic pattern cannot match.
 					continue;
 				}
