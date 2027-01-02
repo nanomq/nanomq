@@ -1317,6 +1317,12 @@ broker(conf *nanomq_conf)
 	if (rv != 0) {
 		NANO_NNG_FATAL("nng_nmq_tcp0_open", rv);
 	}
+	// The broker commits delivery options together with each authorized
+	// routing change in sub_ctx_handle and unsub_ctx_handle.
+	if ((rv = nng_socket_set_bool(
+	         sock, NMQ_OPT_MQTT_BROKER_SUBSCRIPTIONS, true)) != 0) {
+		NANO_NNG_FATAL(NMQ_OPT_MQTT_BROKER_SUBSCRIPTIONS, rv);
+	}
 	log_debug("listener init finished");
 
 	// HTTP Service
