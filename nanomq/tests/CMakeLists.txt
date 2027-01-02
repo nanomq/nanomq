@@ -60,7 +60,7 @@ if(NANOMQ_TESTS)
         target_compile_definitions(broker_dup_test PRIVATE DELAY_DISCONNECT)
         set_property(TARGET broker_dup_test PROPERTY C_STANDARD 11)
         set_property(TARGET broker_dup_test APPEND_STRING PROPERTY
-            LINK_FLAGS " -Wl,--wrap=nni_pipe_send,--wrap=nano_dismsg_composer,--wrap=nng_msg_cmd_type")
+            LINK_FLAGS " -Wl,--wrap=nni_pipe_send,--wrap=nano_dismsg_composer,--wrap=nng_msg_cmd_type,--wrap=nng_ctx_recv")
         set(handoff_command broker_dup_test --session-handoff)
         set(handoff_properties RUN_SERIAL TRUE SKIP_RETURN_CODE 77 TIMEOUT 60)
         add_test(NAME nanomq.broker_session_handoff_test COMMAND ${handoff_command})

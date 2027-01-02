@@ -608,7 +608,9 @@ open_session(wire_client *client, const char *url, char id, bool clean,
 // SUBACK. Delaying the worker must not change the replacement's routing.
 static atomic_int end_stage;
 static atomic_uint end_id;
+static _Thread_local bool processing_end;
 extern uint8_t __real_nng_msg_cmd_type(nng_msg *);
+extern void __real_nng_ctx_recv(nng_ctx, nng_aio *);
 
 uint8_t
 __wrap_nng_msg_cmd_type(nng_msg *msg)
@@ -621,8 +623,20 @@ __wrap_nng_msg_cmd_type(nng_msg *msg)
 			nng_msleep(1);
 		}
 		assert(atomic_load(&end_stage) == 2);
+		processing_end = true;
 	}
 	return cmd;
+}
+
+void
+__wrap_nng_ctx_recv(nng_ctx ctx, nng_aio *aio)
+{
+	// The same worker rearms its receive after finishing CMD_SESSION_END.
+	if (processing_end) {
+		processing_end = false;
+		atomic_store(&end_stage, 3);
+	}
+	__real_nng_ctx_recv(ctx, aio);
 }
 
 static void
@@ -646,7 +660,13 @@ test_late_session_end(const char *url)
 	bool stale = dbhash_check_topic(pid, "dup");
 	subscribe(&sub, 5, 0);
 	atomic_store(&end_stage, 2);
+	deadline = nng_clock() + 3000;
+	while (atomic_load(&end_stage) != 3 && nng_clock() < deadline) {
+		nng_msleep(1);
+	}
+	assert(atomic_load(&end_stage) == 3);
 	assert(!stale);
+	assert(dbhash_check_topic(pid, "dup"));
 	wire_open(&pub, url, 5, 'J');
 	publish(&pub, 5, 0, false);
 	expect_publish(&sub, 5, 0, false);
