@@ -192,13 +192,13 @@ unsub_ctx_handle(nano_work *work)
 	topic_node *   tn = work->unsub_pkt->node;
 	char *         topic_str;
 	char *         client_id;
-	struct client *cli     = NULL;
-	void *         cli_ctx = NULL;
-	int rv;
+	int            rv = 0;
 	conn_param *cp = (conn_param *) nng_msg_get_conn_param(work->msg);
+	nmq_subscription_batch batch = {
+		.db = work->db, .id = work->pid.id, .cp = cp
+	};
 
-	client_id = (char *) conn_param_get_clientid(
-	    (conn_param *) nng_msg_get_conn_param(work->msg));
+	client_id = (char *) conn_param_get_clientid(cp);
 
 	// delete ctx_unsub in treeDB
 	while (tn) {
@@ -209,6 +209,10 @@ unsub_ctx_handle(nano_work *work)
 
 		// parse topic string
 		topic_str = nng_strndup(tn->topic.body, tn->topic.len);
+		if (topic_str == NULL) {
+			rv = NNG_ENOMEM;
+			break;
+		}
 		log_info("UnSub topic [%s] in client [%s]. pid [%d]",
 		         topic_str, client_id, work->unsub_pkt->packet_id);
 
@@ -229,27 +233,22 @@ unsub_ctx_handle(nano_work *work)
 			topic_str = rewritten_topic;
 		}
 
-		rv = sub_ctx_del(work->db, topic_str, work->pid.id);
+		rv = nmq_subscription_apply(
+		    &batch, topic_str, tn, CMD_UNSUBSCRIBE, 0, NULL);
 
-		if (rv == 0) { // find the topic
-			tn->reason_code = 0x00;
-			log_debug("find and delete this client.");
-		} else { // not find the topic
-			tn->reason_code = 0x11;
-			log_debug("not find and response ack.");
+		nng_strfree(topic_str);
+		if (rv != 0) {
+			// A late worker must not forward an obsolete bridge update.
+			break;
 		}
-
-		// free local varibale
-		nng_free(topic_str, strlen(topic_str) + 1);
+		tn->reason_code = 0x00;
 
 		tn = tn->next;
 	}
 
-	// check treeDB
-	//	print_db_tree(work->db);
-
+	nmq_subscription_finish(&batch);
 	log_debug("end of unsub ctx handle.\n");
-	return 0;
+	return rv == 0 ? 0 : UNSPECIFIED_ERROR;
 }
 
 void

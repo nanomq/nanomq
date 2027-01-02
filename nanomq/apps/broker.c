@@ -83,13 +83,40 @@
 #include <unistd.h>
 #endif
 
-volatile sig_atomic_t keepRunning = 1;
+// The signal handler and the broker's control thread can both request a
+// stop. Workers only need the flag, with no other data published through it.
+#if defined(_MSC_VER)
+#include <intrin.h>
+static volatile long keepRunning = 1;
+#else
+static volatile sig_atomic_t keepRunning = 1;
+#endif
+
+static inline bool
+broker_running(void)
+{
+#if defined(_MSC_VER)
+	return _InterlockedCompareExchange(&keepRunning, 0, 0) != 0;
+#else
+	return __atomic_load_n(&keepRunning, __ATOMIC_RELAXED) != 0;
+#endif
+}
+
+static inline void
+broker_set_running(bool running)
+{
+#if defined(_MSC_VER)
+	_InterlockedExchange(&keepRunning, running);
+#else
+	__atomic_store_n(&keepRunning, running, __ATOMIC_RELAXED);
+#endif
+}
 
 #if (defined DEBUG) && (defined ASAN)
 void
 intHandler(int dummy)
 {
-	keepRunning = 0;
+	broker_set_running(false);
 	fprintf(stderr, "\nBroker exit(0).\n");
 }
 #else
@@ -120,7 +147,7 @@ void sig_handler(int signum)
 		exit(EXIT_FAILURE);
 	}
 	if (signum == SIGILL || signum == SIGTERM)
-		keepRunning = 0;
+		broker_set_running(false);
 }
 #endif
 #endif
@@ -209,6 +236,36 @@ static nng_optspec cmd_opts[] = {
 static void nmq_fanout_publish(nano_work *work, nng_msg *smsg,
     cvector(mqtt_msg_info) msg_infos);
 
+static void
+send_subscription_ack(nano_work *work, nng_msg *msg)
+{
+	// Local sends transfer the message synchronously. Finish SEND on this
+	// thread to avoid a task queue round trip for each SUBACK/UNSUBACK.
+	// Rearming the context can immediately deliver a backlogged request.
+	// Defer its completion so the first source gets its receive back.
+#if defined(_MSC_VER)
+	static __declspec(thread) bool completing;
+#elif defined(__GNUC__) || defined(__clang__)
+	static __thread bool completing;
+#else
+	static _Thread_local bool completing;
+#endif
+	bool direct = work->proto == PROTO_MQTT_BROKER && !completing;
+	nng_aio *aio = work->aio;
+	nng_aio_set_prov_data(aio, &work->pid.id);
+	nng_aio_set_msg(aio, msg);
+	work->msg   = NULL;
+	work->state = SEND;
+	nng_ctx_send(work->ctx, aio);
+	if (direct) {
+		completing = true;
+		nng_aio_finish_sync(aio, 0);
+		completing = false;
+	} else {
+		nng_aio_finish(aio, 0);
+	}
+}
+
 void
 server_cb(void *arg)
 {
@@ -219,7 +276,7 @@ server_cb(void *arg)
 
 	nng_socket    *newsock = NULL;
 
-	if (keepRunning == 0) {
+	if (!broker_running()) {
 		return;
 	}
 
@@ -449,8 +506,13 @@ server_cb(void *arg)
 								nng_msg_set_cmd_type(rmsg, CMD_PUBLISH);
 							}
 						}
-						if (encode_pub_message(rmsg, work, PUBLISH)) {
+						if (encode_pub_message(rmsg, work, PUBLISH) &&
+						    (nng_msg_get_proto_data(rmsg) != NULL ||
+						        nng_mqtt_msg_proto_data_alloc(rmsg) == 0)) {
 							nng_mqtt_msg_set_sub_retain_bool(rmsg, true);
+							// The synchronous send checks this borrowed
+							// reference before queuing the reply.
+							nng_msg_set_conn_param(rmsg, work->cparam);
 							nng_aio_set_msg(work->aio, rmsg);
 							nng_aio_set_prov_data(work->aio, &work->pid.id);
 							nng_ctx_send(work->ctx, work->aio);
@@ -471,14 +533,7 @@ server_cb(void *arg)
 				cvector_free(work->msg_ret);
 			}
 			nng_msg_set_cmd_type(smsg, CMD_SUBACK);
-			nng_aio_set_prov_data(work->aio, &work->pid.id);
-			nng_aio_set_msg(work->aio, smsg);
-			work->msg   = NULL;
-			work->state = SEND;
-			nng_ctx_send(work->ctx, work->aio);
-			smsg = NULL;
-			nng_aio_finish(work->aio, 0);
-			// free conn_param in SEND state
+			send_subscription_ack(work, smsg);
 			break;
 		} else if (work->flag == CMD_UNSUBSCRIBE) {
 			smsg = work->msg;
@@ -505,14 +560,7 @@ server_cb(void *arg)
 			// free unsub_pkt
 			unsub_pkt_free(work->unsub_pkt);
 			work->unsub_pkt = NULL;
-			nng_aio_set_prov_data(work->aio, &work->pid.id);
-			nng_aio_set_msg(work->aio, work->msg);
-			work->msg   = NULL;
-			work->state = SEND;
-			nng_ctx_send(work->ctx, work->aio);
-			smsg = NULL;
-			nng_aio_finish(work->aio, 0);
-			//free conn_param in SEND state
+			send_subscription_ack(work, smsg);
 			break;
 
 		unsub_error:
@@ -586,8 +634,13 @@ server_cb(void *arg)
 			hook_entry(work, reason_code);
 			nng_msg_free(work->msg);
 			work->msg = smsg;
-			handle_pub(work, work->pipe_ct,
-			    MQTT_PROTOCOL_VERSION_v311, true);
+			if (smsg == NULL) {
+				work->flag = 0;
+				work->state = SEND;
+				nng_aio_finish(work->aio, 0);
+				break;
+			}
+			handle_pub(work, work->pipe_ct, work->proto_ver, true);
 			// set flag after hanlde_pub to avoid bridging logic
 			work->flag = CMD_PUBLISH;
 			// remember to free conn_param in WAIT
@@ -605,15 +658,17 @@ server_cb(void *arg)
 				work->flag = CMD_DISCONNECT_EV;
 				hook_entry(work, work->proto == PROTO_MQTT_BROKER
 				        ? nano_msg_notify_code(msg) : 0);
-				nng_msg_set_cmd_type(msg, CMD_PUBLISH);
-				handle_pub(work, work->pipe_ct,
-				    MQTT_PROTOCOL_VERSION_v311, true);
+				// nano_msg_notify encoded the source connection's version.
+				// Skip the v5 property length before delivering the JSON.
+				nng_msg_set_cmd_type(msg, work->proto_ver == MQTT_PROTOCOL_VERSION_v5
+				        ? CMD_PUBLISH_V5 : CMD_PUBLISH);
+				handle_pub(work, work->pipe_ct, work->proto_ver, true);
 				work->flag = CMD_PUBLISH;
 			}
-			if (!cached) {
-				if (dbhash_check_id(work->pid.id)) {
-					destroy_sub_client(work->pid.id, work->db);
-				}
+			// Local session retirement already detached its subscriptions.
+			// A delayed event cannot clean up by a reusable client ID.
+			if (work->proto != PROTO_MQTT_BROKER) {
+				destroy_sub_client(work->pid.id, work->db);
 				dbhash_del_atpair_queue(work->pid.id);
 			}
 			if (work->flag == CMD_SESSION_END) {
@@ -1262,6 +1317,12 @@ broker(conf *nanomq_conf)
 	if (rv != 0) {
 		NANO_NNG_FATAL("nng_nmq_tcp0_open", rv);
 	}
+	// The broker commits delivery options together with each authorized
+	// routing change in sub_ctx_handle and unsub_ctx_handle.
+	if ((rv = nng_socket_set_bool(
+	         sock, NMQ_OPT_MQTT_BROKER_SUBSCRIPTIONS, true)) != 0) {
+		NANO_NNG_FATAL(NMQ_OPT_MQTT_BROKER_SUBSCRIPTIONS, rv);
+	}
 	log_debug("listener init finished");
 
 	// HTTP Service
@@ -1578,8 +1639,13 @@ broker(conf *nanomq_conf)
 	for (size_t y = 0; y < nanomq_conf->pre_sessions.count; y++) {
 		conf_session_node *node = nanomq_conf->pre_sessions.nodes[y];
 		for (size_t x = 0; x < node->sub_count; x++) {
-			dbtree_insert_client(db, node->sub_list[x]->remote_topic, node->idhash);
-			dbhash_insert_topic(node->idhash, node->sub_list[x]->remote_topic, 2);
+			bool existed;
+			char *topic = node->sub_list[x]->remote_topic;
+			if ((rv = dbhash_subscribe(db, node->idhash, NULL, topic,
+			         2, &existed)) != 0) {
+				log_error("Cannot install preset subscription for pipe %u: %s",
+				    node->idhash, nng_strerror(rv));
+			}
 		}
 	}
 
@@ -1692,7 +1758,7 @@ broker(conf *nanomq_conf)
 	}
 
 	for (;;) {
-		if (keepRunning == 0) {
+		if (!broker_running()) {
 			broker_release_workers(
 			    nanomq_conf, works, num_work, is_testing, sock, inproc_sock);
 			break;
@@ -1701,7 +1767,7 @@ broker(conf *nanomq_conf)
 	}
 #else
 	for (;;) {
-		if (keepRunning == 0) {
+		if (!broker_running()) {
 			break;
 		}
 		nng_msleep(1000);
@@ -1715,7 +1781,7 @@ broker(conf *nanomq_conf)
 void
 broker_stop_for_test(void)
 {
-	keepRunning = 0;
+	broker_set_running(false);
 }
 
 void
@@ -2247,7 +2313,7 @@ broker_start_with_conf(void *nmq_conf)
 	int pid = 0;
 	conf *nanomq_conf = nmq_conf;
 
-	keepRunning = 1;
+	broker_set_running(true);
 
 	if (!status_check(&pid)) {
 		fprintf(stderr,

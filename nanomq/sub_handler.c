@@ -353,7 +353,7 @@ int
 sub_ctx_handle(nano_work *work)
 {
 	int topic_len = 0;
-	int topic_exist = 0;
+	bool topic_exist = false;
 	char *topic_str = NULL;
 	bool auth_http_reject = false;
 	topic_node *tn = NULL;
@@ -365,6 +365,10 @@ sub_ctx_handle(nano_work *work)
 	if (work->sub_pkt->packet_id == 0) {
 		return -2;
 	}
+
+	property_data *sid = property_get_value(
+	    work->sub_pkt->properties, SUBSCRIPTION_IDENTIFIER);
+	uint32_t subid = sid == NULL ? 0 : sid->p_value.varint;
 
 	tn = work->sub_pkt->node;
 #ifdef ACL_SUPP
@@ -424,7 +428,10 @@ sub_ctx_handle(nano_work *work)
 #ifdef STATISTICS
 	// TODO
 #endif
-	// nng_msg **retain = NULL;
+	nmq_subscription_batch batch = {
+		.db = work->db, .id = work->pid.id, .cp = work->cparam
+	};
+	int result = 0;
 	tn = work->sub_pkt->node;
 	while (tn != NULL && auth_http_reject == false) {
 		char *rewritten_topic = NULL;
@@ -482,7 +489,9 @@ sub_ctx_handle(nano_work *work)
 					// closes the connection without a SUBACK
 					// (see broker.c).
 					log_warn("acl deny, disconnect client");
-					return BANNED;
+					nng_strfree(rewritten_topic);
+					result = BANNED;
+					break;
 				} else if (work->config->acl_deny_action ==
 				    ACL_IGNORE) {
 					// Deny & ignore: reject this topic filter
@@ -498,17 +507,12 @@ sub_ctx_handle(nano_work *work)
 		}
 #endif
 
-		topic_exist = dbhash_check_topic(work->pid.id, topic_str);
-		if (!topic_exist) {
-			dbtree_insert_client(
-			    work->db, topic_str, work->pid.id);
-
-			dbhash_insert_topic(work->pid.id, topic_str, tn->qos);
+		if (nmq_subscription_apply(&batch, topic_str, tn, CMD_SUBSCRIBE,
+		        subid, &topic_exist) != 0) {
+			nng_strfree(rewritten_topic);
+			result = UNSPECIFIED_ERROR;
+			break;
 		}
-
-		// Note.
-		// if topic already exists then update sub options.
-		// qos, retain handling, no local (already did in protocol layer)
 
 		// Retain msg
 		uint8_t rh = tn->retain_handling;
@@ -540,47 +544,24 @@ sub_ctx_handle(nano_work *work)
 		tn = tn->next;
 	}
 
+	nmq_subscription_finish(&batch);
 #ifdef DEBUG
 	dbtree_print(work->db);
 #endif
 	log_debug("end of sub ctx handle.\n");
-	return 0;
+	return result;
 }
 
 int
 sub_ctx_del(void *db, char *topic, uint32_t pid)
 {
-	dbtree_delete_client((dbtree *)db, topic, pid);
-
-	dbhash_del_topic(pid, topic);
-
-	return 0;
+	return dbhash_unsubscribe(db, pid, NULL, topic);
 }
 
-static void *
-destroy_sub_client_cb(void *args, char *topic)
-{
-	sub_destroy_info *des = (sub_destroy_info *) args;
-
-	dbtree_delete_client(des->db, topic, des->pid);
-
-	return NULL;
-}
-
-// Call by disconnect ev, if disconnect, delete all node which 
-// this pipe subscribed on tree and topic_queue,  free db_ctxt,
-// if it's ref == 0 delete it.
 void
-destroy_sub_client(uint32_t pid, dbtree * db)
+destroy_sub_client(uint32_t pid, dbtree *db)
 {
-	sub_destroy_info sdi = {
-		.pid = pid,
-		.db = db,
-	};
-
-	dbhash_del_topic_queue(pid, &destroy_sub_client_cb, (void *) &sdi);
-
-	return;
+	dbhash_retire_subscriptions(db, pid, NULL);
 }
 
 void

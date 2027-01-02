@@ -547,7 +547,12 @@ main(void)
 	CHECK(cached.receives == receives && cached.recv == NULL);
 	CHECK(!cached.finalized);
 	nng_aio_free(caching.aio);
-	// Expire the synthetic cached session, without a disconnect event.
+	// MQTT 5 reports the wire close while the session is still cached.
+	// Consume its reference before the next worker tests cancellation.
+	int refs = conn_param_ref(cached.cp);
+	expect_event(sock, CMD_CACHED_DISCONNECT);
+	CHECK(conn_param_ref(cached.cp) == refs - 1);
+	// Retire the synthetic session without posting another event.
 	nni_atomic_set_bool(&cached.pipe->cache, false);
 	nni_pipe_close(cached.pipe);
 	nni_pipe_rele(cached.pipe);
@@ -574,6 +579,7 @@ main(void)
 	}
 	nng_aio_set_timeout(ba, 1000);
 	nng_ctx_recv(b, ba);
+	CHECK(nng_aio_busy(ba) && nng_aio_get_msg(ba) == NULL);
 	nng_aio_cancel(ba);
 	CHECK(!nng_aio_busy(ba));
 	CHECK(nng_aio_result(ba) == NNG_ECANCELED);

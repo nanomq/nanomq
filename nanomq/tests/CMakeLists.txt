@@ -14,7 +14,7 @@ if(NANOMQ_TESTS AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT BUILD_SHARED_LIBS
     nanomq_test(unsub_failure_contract_test)
     foreach(unsub_symbol decode_unsub_msg unsub_ctx_handle bridge_sub_handler
             encode_unsuback_msg decode_properties property_free nng_zalloc
-            nng_free nng_aio_finish nng_ctx_send)
+            nng_free nng_aio_finish nng_aio_finish_sync nng_ctx_send)
         set_property(TARGET unsub_failure_contract_test APPEND_STRING PROPERTY
             LINK_FLAGS " -Wl,--wrap=${unsub_symbol}")
     endforeach()
@@ -60,7 +60,7 @@ if(NANOMQ_TESTS)
         target_compile_definitions(broker_dup_test PRIVATE DELAY_DISCONNECT)
         set_property(TARGET broker_dup_test PROPERTY C_STANDARD 11)
         set_property(TARGET broker_dup_test APPEND_STRING PROPERTY
-            LINK_FLAGS " -Wl,--wrap=nni_pipe_send,--wrap=nano_dismsg_composer")
+            LINK_FLAGS " -Wl,--wrap=nni_pipe_send,--wrap=nano_dismsg_composer,--wrap=nng_msg_cmd_type,--wrap=nng_ctx_recv")
         set(handoff_command broker_dup_test --session-handoff)
         set(handoff_properties RUN_SERIAL TRUE SKIP_RETURN_CODE 77 TIMEOUT 60)
         add_test(NAME nanomq.broker_session_handoff_test COMMAND ${handoff_command})

@@ -157,6 +157,13 @@ __wrap_nng_aio_finish(nng_aio *aio, int result)
 }
 
 void
+__wrap_nng_aio_finish_sync(nng_aio *aio, int result)
+{
+	CHECK(send_calls == 1);
+	__wrap_nng_aio_finish(aio, result);
+}
+
+void
 __wrap_nng_ctx_send(nng_ctx ctx, nng_aio *aio)
 {
 	(void) ctx;

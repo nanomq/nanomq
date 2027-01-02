@@ -5,6 +5,7 @@
 #include "tests_api.h"
 #include "core/reap.h"
 #include <nng/protocol/mqtt/mqtt_parser.h>
+#include <nng/protocol/mqtt/nmq_mqtt.h>
 #include <nng/supplemental/nanolib/file.h>
 #include <nng/supplemental/nanolib/hash_table.h>
 
@@ -603,6 +604,76 @@ open_session(wire_client *client, const char *url, char id, bool clean,
 	assert(body[0] == present && body[1] == 0);
 }
 
+// Keep the expired session's event pending until its replacement has a
+// SUBACK. Delaying the worker must not change the replacement's routing.
+static atomic_int end_stage;
+static atomic_uint end_id;
+static _Thread_local bool processing_end;
+extern uint8_t __real_nng_msg_cmd_type(nng_msg *);
+extern void __real_nng_ctx_recv(nng_ctx, nng_aio *);
+
+uint8_t
+__wrap_nng_msg_cmd_type(nng_msg *msg)
+{
+	uint8_t cmd = __real_nng_msg_cmd_type(msg);
+	if (cmd == CMD_SESSION_END && nng_msg_get_pipe(msg).id == atomic_load(&end_id)) {
+		atomic_store(&end_stage, 1);
+		nng_time deadline = nng_clock() + 5000;
+		while (atomic_load(&end_stage) == 1 && nng_clock() < deadline) {
+			nng_msleep(1);
+		}
+		assert(atomic_load(&end_stage) == 2);
+		processing_end = true;
+	}
+	return cmd;
+}
+
+void
+__wrap_nng_ctx_recv(nng_ctx ctx, nng_aio *aio)
+{
+	// The same worker rearms its receive after finishing CMD_SESSION_END.
+	if (processing_end) {
+		processing_end = false;
+		atomic_store(&end_stage, 3);
+	}
+	__real_nng_ctx_recv(ctx, aio);
+}
+
+static void
+test_late_session_end(const char *url)
+{
+	wire_client sub, pub;
+	char id = 'L';
+	uint32_t pid = nanomq_siphash_32(&id, 1, NULL);
+	atomic_store(&end_id, pid);
+	open_session(&sub, url, id, true, 60, -1, false);
+	subscribe(&sub, 5, 0);
+	uint8_t disconnect[] = { CMD_DISCONNECT, 0 };
+	expect_closed_after(&sub, disconnect, sizeof(disconnect));
+	open_session(&sub, url, id, true, 0, -1, false);
+	nng_time deadline = nng_clock() + 3000;
+	while (!atomic_load(&end_stage) && nng_clock() < deadline) {
+		nng_msleep(1);
+	}
+	assert(atomic_load(&end_stage) == 1);
+	// Clean Start must drop the old subscription even before the event.
+	bool stale = dbhash_check_topic(pid, "dup");
+	subscribe(&sub, 5, 0);
+	atomic_store(&end_stage, 2);
+	deadline = nng_clock() + 3000;
+	while (atomic_load(&end_stage) != 3 && nng_clock() < deadline) {
+		nng_msleep(1);
+	}
+	assert(atomic_load(&end_stage) == 3);
+	assert(!stale);
+	assert(dbhash_check_topic(pid, "dup"));
+	wire_open(&pub, url, 5, 'J');
+	publish(&pub, 5, 0, false);
+	expect_publish(&sub, 5, 0, false);
+	wire_close(&sub);
+	wire_close(&pub);
+}
+
 static void
 test_listener_close(const char *url, conf *cfg)
 {
@@ -1188,6 +1259,7 @@ main(int argc, char **argv)
 	}
 #ifdef DELAY_DISCONNECT
 	if (handoff) {
+		test_late_session_end(urls[0]);
 		test_session_will(urls[0]);
 		for (size_t i = 0; i < transports; i++) {
 			test_no_local_will(urls[i]);
