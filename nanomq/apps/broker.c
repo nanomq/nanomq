@@ -236,6 +236,36 @@ static nng_optspec cmd_opts[] = {
 static void nmq_fanout_publish(nano_work *work, nng_msg *smsg,
     cvector(mqtt_msg_info) msg_infos);
 
+static void
+send_subscription_ack(nano_work *work, nng_msg *msg)
+{
+	// Local sends transfer the message synchronously. Finish SEND on this
+	// thread to avoid a task queue round trip for each SUBACK/UNSUBACK.
+	// Rearming the context can immediately deliver a backlogged request.
+	// Defer its completion so the first source gets its receive back.
+#if defined(_MSC_VER)
+	static __declspec(thread) bool completing;
+#elif defined(__GNUC__) || defined(__clang__)
+	static __thread bool completing;
+#else
+	static _Thread_local bool completing;
+#endif
+	bool direct = work->proto == PROTO_MQTT_BROKER && !completing;
+	nng_aio *aio = work->aio;
+	nng_aio_set_prov_data(aio, &work->pid.id);
+	nng_aio_set_msg(aio, msg);
+	work->msg   = NULL;
+	work->state = SEND;
+	nng_ctx_send(work->ctx, aio);
+	if (direct) {
+		completing = true;
+		nng_aio_finish_sync(aio, 0);
+		completing = false;
+	} else {
+		nng_aio_finish(aio, 0);
+	}
+}
+
 void
 server_cb(void *arg)
 {
@@ -503,14 +533,7 @@ server_cb(void *arg)
 				cvector_free(work->msg_ret);
 			}
 			nng_msg_set_cmd_type(smsg, CMD_SUBACK);
-			nng_aio_set_prov_data(work->aio, &work->pid.id);
-			nng_aio_set_msg(work->aio, smsg);
-			work->msg   = NULL;
-			work->state = SEND;
-			nng_ctx_send(work->ctx, work->aio);
-			smsg = NULL;
-			nng_aio_finish(work->aio, 0);
-			// free conn_param in SEND state
+			send_subscription_ack(work, smsg);
 			break;
 		} else if (work->flag == CMD_UNSUBSCRIBE) {
 			smsg = work->msg;
@@ -537,14 +560,7 @@ server_cb(void *arg)
 			// free unsub_pkt
 			unsub_pkt_free(work->unsub_pkt);
 			work->unsub_pkt = NULL;
-			nng_aio_set_prov_data(work->aio, &work->pid.id);
-			nng_aio_set_msg(work->aio, work->msg);
-			work->msg   = NULL;
-			work->state = SEND;
-			nng_ctx_send(work->ctx, work->aio);
-			smsg = NULL;
-			nng_aio_finish(work->aio, 0);
-			//free conn_param in SEND state
+			send_subscription_ack(work, smsg);
 			break;
 
 		unsub_error:

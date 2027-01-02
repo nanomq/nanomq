@@ -8,7 +8,7 @@
 //
 
 // Run valid requests through the real worker, decoder, subscription stores,
-// bridge handler and ACK encoder. Only asynchronous I/O is intercepted.
+// bridge handler and ACK encoder. Run inline completions on the real AIO.
 #include "include/bridge.h"
 #include "include/sub_handler.h"
 #include "nng/protocol/mqtt/mqtt_parser.h"
@@ -38,6 +38,8 @@ static const char *filters[] = {
 static nng_mqtt_client bridge_client_fixture;
 static size_t bridge_calls;
 static int send_calls, recv_calls, finish_calls;
+static nano_work *worker;
+static nng_msg   *backlog;
 
 int
 __wrap_nng_mqtt_unsubscribe_async(nng_mqtt_client *client,
@@ -57,6 +59,7 @@ __wrap_nng_ctx_send(nng_ctx ctx, nng_aio *aio)
 {
 	(void) ctx;
 	CHECK(nng_aio_get_msg(aio) != NULL);
+	nng_aio_set_msg(aio, NULL); // The transport owns the encoded reply.
 	send_calls++;
 }
 
@@ -66,6 +69,11 @@ __wrap_nng_ctx_recv(nng_ctx ctx, nng_aio *aio)
 	(void) ctx;
 	CHECK(nng_aio_get_msg(aio) == NULL);
 	recv_calls++;
+	if (backlog != NULL) {
+		nng_aio_set_msg(aio, backlog);
+		backlog = NULL;
+		server_cb(worker);
+	}
 }
 
 void
@@ -192,18 +200,40 @@ check_workflow(uint8_t version, bool mounted, bool user_property,
 	conn_param_clone(cp); // The protocol's reference is released in SEND.
 	nng_msg_set_conn_param(msg, cp);
 	nng_msg_set_pipe(msg, (nng_pipe) { .id = owner });
-	CHECK(nng_aio_alloc(&work.aio, NULL, NULL) == 0);
+	worker = &work;
+	CHECK(nng_aio_alloc(&work.aio, server_cb, worker) == 0);
+	// On the first receive, model a second ready packet. Its SEND must
+	// leave the synchronous callback before receiving any more work.
+	nng_msg *second = NULL;
+	if (!transparent) {
+		second = valid_request(version, user_property, packet_id + 1);
+		conn_param_clone(cp);
+		nng_msg_set_conn_param(second, cp);
+		nng_msg_set_pipe(second, (nng_pipe) { .id = owner });
+		backlog = second;
+	}
 	nng_aio_set_msg(work.aio, msg);
 	work.state = RECV;
 	bridge_calls = 0;
 	send_calls = recv_calls = finish_calls = 0;
 	server_cb(&work);
-	CHECK(work.state == SEND && work.code == NNG_MQTT_SUCCESS);
+	CHECK(work.code == NNG_MQTT_SUCCESS);
 	CHECK(work.unsub_pkt == NULL && work.msg == NULL);
-	CHECK(nng_aio_get_msg(work.aio) == msg);
-	CHECK(send_calls == 1 && finish_calls == 1 && recv_calls == 0);
+	CHECK(nng_aio_get_msg(work.aio) == NULL && backlog == NULL);
+	CHECK(recv_calls == 1);
+	if (second != NULL) {
+		CHECK(work.state == SEND && send_calls == 2 && finish_calls == 1);
+		CHECK(conn_param_ref(cp) == 2);
+		CHECK(*(uint8_t *) nng_msg_header(second) == CMD_UNSUBACK);
+		nng_msg_free(second);
+		server_cb(&work); // Run the queued completion.
+		CHECK(recv_calls == 2);
+	} else {
+		CHECK(send_calls == 1 && finish_calls == 0);
+	}
+	CHECK(work.state == RECV && work.flag == 0);
 	CHECK(bridge_calls == (transparent ? FILTER_COUNT : 0));
-	CHECK(conn_param_ref(cp) == 2);
+	CHECK(conn_param_ref(cp) == 1);
 
 	// Preserve the existing success reason for absent and repeated filters:
 	// sub_ctx_del is idempotent and returns success for both.
@@ -229,13 +259,8 @@ check_workflow(uint8_t version, bool mounted, bool user_property,
 	check_match(work.db, "$SYS/workflow", false, owner, false);
 	check_match(work.db, keep, false, owner, true);
 
-	// Complete the successful send, then run the real SEND -> RECV cleanup.
-	nng_aio_set_msg(work.aio, NULL);
 	nng_msg_free(msg);
-	server_cb(&work);
-	CHECK(work.state == RECV && work.flag == 0);
-	CHECK(recv_calls == 1 && send_calls == 1 && finish_calls == 1);
-	CHECK(conn_param_ref(cp) == 1);
+	worker = NULL;
 	CHECK(sub_ctx_del(work.db, (char *) keep, owner) == 0);
 	CHECK(sub_ctx_del(work.db, (char *) plain, other) == 0);
 	nng_aio_free(work.aio);

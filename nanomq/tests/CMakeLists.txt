@@ -14,7 +14,7 @@ if(NANOMQ_TESTS AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT BUILD_SHARED_LIBS
     nanomq_test(unsub_failure_contract_test)
     foreach(unsub_symbol decode_unsub_msg unsub_ctx_handle bridge_sub_handler
             encode_unsuback_msg decode_properties property_free nng_zalloc
-            nng_free nng_aio_finish nng_ctx_send)
+            nng_free nng_aio_finish nng_aio_finish_sync nng_ctx_send)
         set_property(TARGET unsub_failure_contract_test APPEND_STRING PROPERTY
             LINK_FLAGS " -Wl,--wrap=${unsub_symbol}")
     endforeach()
