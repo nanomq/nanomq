@@ -1639,8 +1639,13 @@ broker(conf *nanomq_conf)
 	for (size_t y = 0; y < nanomq_conf->pre_sessions.count; y++) {
 		conf_session_node *node = nanomq_conf->pre_sessions.nodes[y];
 		for (size_t x = 0; x < node->sub_count; x++) {
-			dbtree_insert_client(db, node->sub_list[x]->remote_topic, node->idhash);
-			dbhash_insert_topic(node->idhash, node->sub_list[x]->remote_topic, 2);
+			bool existed;
+			char *topic = node->sub_list[x]->remote_topic;
+			if ((rv = dbhash_subscribe(db, node->idhash, NULL, topic,
+			         2, &existed)) != 0) {
+				log_error("Cannot install preset subscription for pipe %u: %s",
+				    node->idhash, nng_strerror(rv));
+			}
 		}
 	}
 
