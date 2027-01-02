@@ -97,7 +97,8 @@ __wrap_nng_ctx_recv(nng_ctx ctx, nng_aio *aio)
 }
 
 static void
-check_event_completion(bool bridge, bool disconnect, enum will_mode will)
+check_event_completion(bool bridge, bool disconnect, enum will_mode will,
+    uint8_t version)
 {
 	conf cfg = { 0 };
 	struct pipe_content pipes = { 0 };
@@ -113,6 +114,7 @@ check_event_completion(bool bridge, bool disconnect, enum will_mode will)
 		connect[9] |= 4;
 	}
 	CHECK(conn_handler(connect, cp, connect[1] + 2) == 0);
+	conn_param_set_proto_ver(cp, version);
 	if (will != NO_WILL) {
 		conn_param_apply_mount_point(cp, "mount");
 	}
@@ -156,6 +158,10 @@ check_event_completion(bool bridge, bool disconnect, enum will_mode will)
 		CHECK(work.state == WAIT && nng_aio_result(work.aio) == 0);
 		CHECK(receives == 0 && work.msg != NULL && work.pub_packet != NULL);
 		CHECK(will == SEND_WILL || work.msg == msg);
+		if (will == NO_WILL) {
+			CHECK(work.pub_packet->payload.len > 0);
+			CHECK(work.pub_packet->payload.data[0] == '{');
+		}
 		if (will == SEND_WILL) {
 			CHECK(strcmp(work.pub_packet->var_header.publish.topic_name.body,
 			          "mount/t") == 0);
@@ -235,12 +241,13 @@ main(void)
 	nng_aio_free(work.aio);
 	dbhash_init_pipe_table();
 	dbhash_init_alias_table();
-	check_event_completion(true, true, NO_WILL);
-	check_event_completion(false, true, NO_WILL);
-	check_event_completion(false, false, NO_WILL);
-	check_event_completion(false, true, SEND_WILL);
-	check_event_completion(false, true, FAIL_WILL);
-	check_event_completion(false, true, TRUNCATE_WILL);
+	check_event_completion(true, true, NO_WILL, MQTT_PROTOCOL_VERSION_v311);
+	check_event_completion(false, true, NO_WILL, MQTT_PROTOCOL_VERSION_v311);
+	check_event_completion(false, true, NO_WILL, MQTT_PROTOCOL_VERSION_v5);
+	check_event_completion(false, false, NO_WILL, MQTT_PROTOCOL_VERSION_v311);
+	check_event_completion(false, true, SEND_WILL, MQTT_PROTOCOL_VERSION_v311);
+	check_event_completion(false, true, FAIL_WILL, MQTT_PROTOCOL_VERSION_v311);
+	check_event_completion(false, true, TRUNCATE_WILL, MQTT_PROTOCOL_VERSION_v311);
 	dbhash_destroy_alias_table();
 	dbhash_destroy_pipe_table();
 	nng_fini();

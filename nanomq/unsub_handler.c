@@ -209,6 +209,9 @@ unsub_ctx_handle(nano_work *work)
 
 		// parse topic string
 		topic_str = nng_strndup(tn->topic.body, tn->topic.len);
+		if (topic_str == NULL) {
+			return UNSPECIFIED_ERROR;
+		}
 		log_info("UnSub topic [%s] in client [%s]. pid [%d]",
 		         topic_str, client_id, work->unsub_pkt->packet_id);
 
@@ -229,7 +232,8 @@ unsub_ctx_handle(nano_work *work)
 			topic_str = rewritten_topic;
 		}
 
-		rv = dbhash_unsubscribe(work->db, work->pid.id, cp, topic_str);
+		rv = nmq_apply_subscription(work->db, work->pid.id, cp,
+		    topic_str, tn, CMD_UNSUBSCRIBE, 0, NULL);
 
 		nng_strfree(topic_str);
 		if (rv != 0) {

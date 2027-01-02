@@ -366,6 +366,10 @@ sub_ctx_handle(nano_work *work)
 		return -2;
 	}
 
+	property_data *sid = property_get_value(
+	    work->sub_pkt->properties, SUBSCRIPTION_IDENTIFIER);
+	uint32_t subid = sid == NULL ? 0 : sid->p_value.varint;
+
 	tn = work->sub_pkt->node;
 #ifdef ACL_SUPP
 	if (work->config != NULL && work->config->auth_http.enable) {
@@ -482,6 +486,7 @@ sub_ctx_handle(nano_work *work)
 					// closes the connection without a SUBACK
 					// (see broker.c).
 					log_warn("acl deny, disconnect client");
+					nng_strfree(rewritten_topic);
 					return BANNED;
 				} else if (work->config->acl_deny_action ==
 				    ACL_IGNORE) {
@@ -498,15 +503,11 @@ sub_ctx_handle(nano_work *work)
 		}
 #endif
 
-		if (dbhash_subscribe(work->db, work->pid.id, work->cparam,
-		        topic_str, tn->qos, &topic_exist) != 0) {
+		if (nmq_apply_subscription(work->db, work->pid.id, work->cparam,
+		        topic_str, tn, CMD_SUBSCRIBE, subid, &topic_exist) != 0) {
 			nng_strfree(rewritten_topic);
 			return UNSPECIFIED_ERROR;
 		}
-
-		// Note.
-		// if topic already exists then update sub options.
-		// qos, retain handling, no local (already did in protocol layer)
 
 		// Retain msg
 		uint8_t rh = tn->retain_handling;

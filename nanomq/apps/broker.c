@@ -449,8 +449,13 @@ server_cb(void *arg)
 								nng_msg_set_cmd_type(rmsg, CMD_PUBLISH);
 							}
 						}
-						if (encode_pub_message(rmsg, work, PUBLISH)) {
+						if (encode_pub_message(rmsg, work, PUBLISH) &&
+						    (nng_msg_get_proto_data(rmsg) != NULL ||
+						        nng_mqtt_msg_proto_data_alloc(rmsg) == 0)) {
 							nng_mqtt_msg_set_sub_retain_bool(rmsg, true);
+							// The synchronous send checks this borrowed
+							// reference before queuing the reply.
+							nng_msg_set_conn_param(rmsg, work->cparam);
 							nng_aio_set_msg(work->aio, rmsg);
 							nng_aio_set_prov_data(work->aio, &work->pid.id);
 							nng_ctx_send(work->ctx, work->aio);
@@ -586,8 +591,13 @@ server_cb(void *arg)
 			hook_entry(work, reason_code);
 			nng_msg_free(work->msg);
 			work->msg = smsg;
-			handle_pub(work, work->pipe_ct,
-			    MQTT_PROTOCOL_VERSION_v311, true);
+			if (smsg == NULL) {
+				work->flag = 0;
+				work->state = SEND;
+				nng_aio_finish(work->aio, 0);
+				break;
+			}
+			handle_pub(work, work->pipe_ct, work->proto_ver, true);
 			// set flag after hanlde_pub to avoid bridging logic
 			work->flag = CMD_PUBLISH;
 			// remember to free conn_param in WAIT
@@ -605,9 +615,11 @@ server_cb(void *arg)
 				work->flag = CMD_DISCONNECT_EV;
 				hook_entry(work, work->proto == PROTO_MQTT_BROKER
 				        ? nano_msg_notify_code(msg) : 0);
-				nng_msg_set_cmd_type(msg, CMD_PUBLISH);
-				handle_pub(work, work->pipe_ct,
-				    MQTT_PROTOCOL_VERSION_v311, true);
+				// nano_msg_notify encoded the source connection's version.
+				// Skip the v5 property length before delivering the JSON.
+				nng_msg_set_cmd_type(msg, work->proto_ver == MQTT_PROTOCOL_VERSION_v5
+				        ? CMD_PUBLISH_V5 : CMD_PUBLISH);
+				handle_pub(work, work->pipe_ct, work->proto_ver, true);
 				work->flag = CMD_PUBLISH;
 			}
 			// Local session retirement already detached its subscriptions.
