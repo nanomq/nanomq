@@ -353,7 +353,7 @@ int
 sub_ctx_handle(nano_work *work)
 {
 	int topic_len = 0;
-	int topic_exist = 0;
+	bool topic_exist = false;
 	char *topic_str = NULL;
 	bool auth_http_reject = false;
 	topic_node *tn = NULL;
@@ -498,12 +498,10 @@ sub_ctx_handle(nano_work *work)
 		}
 #endif
 
-		topic_exist = dbhash_check_topic(work->pid.id, topic_str);
-		if (!topic_exist) {
-			dbtree_insert_client(
-			    work->db, topic_str, work->pid.id);
-
-			dbhash_insert_topic(work->pid.id, topic_str, tn->qos);
+		if (dbhash_subscribe(work->db, work->pid.id, work->cparam,
+		        topic_str, tn->qos, &topic_exist) != 0) {
+			nng_strfree(rewritten_topic);
+			return UNSPECIFIED_ERROR;
 		}
 
 		// Note.
@@ -550,37 +548,13 @@ sub_ctx_handle(nano_work *work)
 int
 sub_ctx_del(void *db, char *topic, uint32_t pid)
 {
-	dbtree_delete_client((dbtree *)db, topic, pid);
-
-	dbhash_del_topic(pid, topic);
-
-	return 0;
+	return dbhash_unsubscribe(db, pid, NULL, topic);
 }
 
-static void *
-destroy_sub_client_cb(void *args, char *topic)
-{
-	sub_destroy_info *des = (sub_destroy_info *) args;
-
-	dbtree_delete_client(des->db, topic, des->pid);
-
-	return NULL;
-}
-
-// Call by disconnect ev, if disconnect, delete all node which 
-// this pipe subscribed on tree and topic_queue,  free db_ctxt,
-// if it's ref == 0 delete it.
 void
-destroy_sub_client(uint32_t pid, dbtree * db)
+destroy_sub_client(uint32_t pid, dbtree *db)
 {
-	sub_destroy_info sdi = {
-		.pid = pid,
-		.db = db,
-	};
-
-	dbhash_del_topic_queue(pid, &destroy_sub_client_cb, (void *) &sdi);
-
-	return;
+	dbhash_retire_subscriptions(db, pid, NULL);
 }
 
 void

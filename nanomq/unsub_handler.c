@@ -229,18 +229,14 @@ unsub_ctx_handle(nano_work *work)
 			topic_str = rewritten_topic;
 		}
 
-		rv = sub_ctx_del(work->db, topic_str, work->pid.id);
+		rv = dbhash_unsubscribe(work->db, work->pid.id, cp, topic_str);
 
-		if (rv == 0) { // find the topic
-			tn->reason_code = 0x00;
-			log_debug("find and delete this client.");
-		} else { // not find the topic
-			tn->reason_code = 0x11;
-			log_debug("not find and response ack.");
+		nng_strfree(topic_str);
+		if (rv != 0) {
+			// A late worker must not forward an obsolete bridge update.
+			return UNSPECIFIED_ERROR;
 		}
-
-		// free local varibale
-		nng_free(topic_str, strlen(topic_str) + 1);
+		tn->reason_code = 0x00;
 
 		tn = tn->next;
 	}

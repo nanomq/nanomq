@@ -610,10 +610,10 @@ server_cb(void *arg)
 				    MQTT_PROTOCOL_VERSION_v311, true);
 				work->flag = CMD_PUBLISH;
 			}
-			if (!cached) {
-				if (dbhash_check_id(work->pid.id)) {
-					destroy_sub_client(work->pid.id, work->db);
-				}
+			// Local session retirement already detached its subscriptions.
+			// A delayed event cannot clean up by a reusable client ID.
+			if (work->proto != PROTO_MQTT_BROKER) {
+				destroy_sub_client(work->pid.id, work->db);
 				dbhash_del_atpair_queue(work->pid.id);
 			}
 			if (work->flag == CMD_SESSION_END) {
