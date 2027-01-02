@@ -83,13 +83,40 @@
 #include <unistd.h>
 #endif
 
-volatile sig_atomic_t keepRunning = 1;
+// The signal handler and the broker's control thread can both request a
+// stop. Workers only need the flag, with no other data published through it.
+#if defined(_MSC_VER)
+#include <intrin.h>
+static volatile long keepRunning = 1;
+#else
+static volatile sig_atomic_t keepRunning = 1;
+#endif
+
+static inline bool
+broker_running(void)
+{
+#if defined(_MSC_VER)
+	return _InterlockedCompareExchange(&keepRunning, 0, 0) != 0;
+#else
+	return __atomic_load_n(&keepRunning, __ATOMIC_RELAXED) != 0;
+#endif
+}
+
+static inline void
+broker_set_running(bool running)
+{
+#if defined(_MSC_VER)
+	_InterlockedExchange(&keepRunning, running);
+#else
+	__atomic_store_n(&keepRunning, running, __ATOMIC_RELAXED);
+#endif
+}
 
 #if (defined DEBUG) && (defined ASAN)
 void
 intHandler(int dummy)
 {
-	keepRunning = 0;
+	broker_set_running(false);
 	fprintf(stderr, "\nBroker exit(0).\n");
 }
 #else
@@ -120,7 +147,7 @@ void sig_handler(int signum)
 		exit(EXIT_FAILURE);
 	}
 	if (signum == SIGILL || signum == SIGTERM)
-		keepRunning = 0;
+		broker_set_running(false);
 }
 #endif
 #endif
@@ -219,7 +246,7 @@ server_cb(void *arg)
 
 	nng_socket    *newsock = NULL;
 
-	if (keepRunning == 0) {
+	if (!broker_running()) {
 		return;
 	}
 
@@ -1704,7 +1731,7 @@ broker(conf *nanomq_conf)
 	}
 
 	for (;;) {
-		if (keepRunning == 0) {
+		if (!broker_running()) {
 			broker_release_workers(
 			    nanomq_conf, works, num_work, is_testing, sock, inproc_sock);
 			break;
@@ -1713,7 +1740,7 @@ broker(conf *nanomq_conf)
 	}
 #else
 	for (;;) {
-		if (keepRunning == 0) {
+		if (!broker_running()) {
 			break;
 		}
 		nng_msleep(1000);
@@ -1727,7 +1754,7 @@ broker(conf *nanomq_conf)
 void
 broker_stop_for_test(void)
 {
-	keepRunning = 0;
+	broker_set_running(false);
 }
 
 void
@@ -2259,7 +2286,7 @@ broker_start_with_conf(void *nmq_conf)
 	int pid = 0;
 	conf *nanomq_conf = nmq_conf;
 
-	keepRunning = 1;
+	broker_set_running(true);
 
 	if (!status_check(&pid)) {
 		fprintf(stderr,
