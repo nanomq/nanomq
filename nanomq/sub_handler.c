@@ -428,7 +428,10 @@ sub_ctx_handle(nano_work *work)
 #ifdef STATISTICS
 	// TODO
 #endif
-	// nng_msg **retain = NULL;
+	nmq_subscription_batch batch = {
+		.db = work->db, .id = work->pid.id, .cp = work->cparam
+	};
+	int result = 0;
 	tn = work->sub_pkt->node;
 	while (tn != NULL && auth_http_reject == false) {
 		char *rewritten_topic = NULL;
@@ -487,7 +490,8 @@ sub_ctx_handle(nano_work *work)
 					// (see broker.c).
 					log_warn("acl deny, disconnect client");
 					nng_strfree(rewritten_topic);
-					return BANNED;
+					result = BANNED;
+					break;
 				} else if (work->config->acl_deny_action ==
 				    ACL_IGNORE) {
 					// Deny & ignore: reject this topic filter
@@ -503,10 +507,11 @@ sub_ctx_handle(nano_work *work)
 		}
 #endif
 
-		if (nmq_apply_subscription(work->db, work->pid.id, work->cparam,
-		        topic_str, tn, CMD_SUBSCRIBE, subid, &topic_exist) != 0) {
+		if (nmq_subscription_apply(&batch, topic_str, tn, CMD_SUBSCRIBE,
+		        subid, &topic_exist) != 0) {
 			nng_strfree(rewritten_topic);
-			return UNSPECIFIED_ERROR;
+			result = UNSPECIFIED_ERROR;
+			break;
 		}
 
 		// Retain msg
@@ -539,11 +544,12 @@ sub_ctx_handle(nano_work *work)
 		tn = tn->next;
 	}
 
+	nmq_subscription_finish(&batch);
 #ifdef DEBUG
 	dbtree_print(work->db);
 #endif
 	log_debug("end of sub ctx handle.\n");
-	return 0;
+	return result;
 }
 
 int
