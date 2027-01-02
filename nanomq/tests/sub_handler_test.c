@@ -16,11 +16,11 @@ main()
 	nano_work *work;
 	nng_socket sock;
 	conf      *nanomq_conf = nng_zalloc(sizeof(conf));
-	nanomq_conf->acl.enable = false;
+	assert(nanomq_conf != NULL);
 
 	/* init work */
 	// sock.id = 0;
-	work = nng_alloc(sizeof(*work));
+	work = nng_zalloc(sizeof(*work));
 	// work->pub_packet = NULL;
 	work->state     = INIT;
 	work->db        = NULL;
